@@ -652,3 +652,62 @@ func TestRotationDuringTheSweepHold(t *testing.T) {
 		t.Fatalf("held again %v after the right key: %+v", d, c.Upstreams()[0])
 	}
 }
+
+// TestHandOver: a signing client hands a proof object over in pieces,
+// through loss, and learns the upstream's answer for the whole; an
+// upstream that restarts is handed it again.
+func TestHandOver(t *testing.T) {
+	auth := &toyAuth{}
+	pol := &testPolicy{}
+	n, c, r := signedPair(t, auth, pol, toySign("k"))
+	n.loss = 0.2
+	obj := make([]byte, 3*MaxPiece+100)
+	for i := range obj {
+		obj[i] = byte(i * 13)
+	}
+	if err := c.HandOver(ObjectSheet, obj); err != nil {
+		t.Fatal(err)
+	}
+	c.Add(topic("a"))
+	n.kick()
+	n.run(time.Minute)
+	o := c.Upstreams()[0].Object
+	if o == nil || !o.Done || o.Status != StatusOK || o.Hash != sha256.Sum256(obj) {
+		t.Fatalf("object %+v", o)
+	}
+	if p := c.Upstreams()[0].Stats.Pieces; p <= 4 {
+		t.Fatalf("%d pieces sent for 4 through loss: the seed lost none, so resending is untested", p)
+	}
+	auth.mu.Lock()
+	got := len(auth.objects)
+	ok := got >= 1 && bytes.Equal(auth.objects[0], obj)
+	auth.mu.Unlock()
+	if !ok || !r.IsLive("p", topic("a")) {
+		t.Fatalf("objects %d, live %v", got, r.IsLive("p", topic("a")))
+	}
+
+	// The upstream restarts: the object is handed over again.
+	n.loss = 0
+	auth2 := &toyAuth{objSt: StatusProofRefused}
+	r2 := NewReceiver(ReceiverConfig{Policy: pol, Authorizer: auth2})
+	n.addReceiver(rcvAddr, r2)
+	n.run(time.Duration(DefaultLifetimes.Default/3)*time.Second + time.Minute)
+	auth2.mu.Lock()
+	again := len(auth2.objects)
+	auth2.mu.Unlock()
+	o = c.Upstreams()[0].Object
+	if again != 1 || !o.Done || o.Status != StatusProofRefused {
+		t.Fatalf("after the restart: objects %d, state %+v", again, o)
+	}
+}
+
+func TestHandOverNeedsSigning(t *testing.T) {
+	c := NewClient(ClientConfig{SenderID: 1, Upstreams: []netip.AddrPort{rcvAddr}})
+	if err := c.HandOver(ObjectSheet, []byte{1}); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("%v", err)
+	}
+	s := NewClient(ClientConfig{SenderID: 1, Upstreams: []netip.AddrPort{rcvAddr}, Sign: toySign("k")})
+	if err := s.HandOver(ObjectSheet, nil); err == nil {
+		t.Fatal("an empty object")
+	}
+}
