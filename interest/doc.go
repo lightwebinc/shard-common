@@ -63,7 +63,9 @@
 //     hearing from the receiver starts its timeouts over and says everything
 //     again at once: a standby edge that takes a consumer over pokes it. A
 //     sender in the middle of a replay says its whole set again, since the
-//     receiver may have dropped what the replay already said.
+//     receiver may have dropped what the replay already said. A forged
+//     poke can so cost the receiver one full set a second, and only while a
+//     replay is under way.
 //
 // A sender accepts answers only from the address it sends to. On Linux,
 // [ServeReceiver] therefore answers from the address each datagram was sent

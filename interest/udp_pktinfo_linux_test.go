@@ -62,11 +62,13 @@ func TestAnswersFromTheAddressAsked(t *testing.T) {
 				up := c.Upstreams()[0]
 				return up.Synced && up.Reachable
 			})
-			mu.Lock()
-			if live != 5 {
-				t.Errorf("%d live, want 5", live)
-			}
-			mu.Unlock()
+			// The receiver answers before it calls OnChange, so the count can
+			// trail the answer by a moment.
+			waitFor(t, "5 live", func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return live == 5
+			})
 			// What the receiver sends unasked comes from there too: a poke is
 			// counted only if it comes from the upstream's address.
 			before := c.Upstreams()[0].Stats.Pokes
