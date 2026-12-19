@@ -688,12 +688,12 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 	a := s.proof
 	if a == nil && s.hasLast && s.lastProof == m.Hash {
 		// A piece of the object just finished, sent again because its answer
-		// was lost: answer as before.
-		var st []RecordStatus
-		if s.lastSt != StatusOK {
-			st = []RecordStatus{{Status: s.lastSt}}
+		// was lost: answer as before, once the authorizer has answered.
+		if s.lastSt == StatusPending {
+			r.mu.Unlock()
+			return nil // still being decided: the sender asks again
 		}
-		b := r.ack(h, tok, ResultOK, s, principal, st, false)
+		b := r.ack(h, tok, ResultOK, s, principal, []RecordStatus{{Status: s.lastSt}}, false)
 		r.mu.Unlock()
 		return b
 	}
@@ -722,6 +722,7 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 		return refuse(StatusProofRefused)
 	}
 	signer := s.signer
+	s.lastSt = StatusPending
 	r.mu.Unlock()
 
 	st := r.auth.Object(principal, []byte(signer), a.kind, a.buf)
@@ -733,9 +734,10 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 	} else if s.lastProof == a.hash {
 		s.lastSt = st
 	}
-	var statuses []RecordStatus
+	// The piece that finishes an object always carries the object's status,
+	// OK included, so a sender knows the whole arrived and was decided.
+	statuses := []RecordStatus{{Status: st}}
 	if st != StatusOK {
-		statuses = []RecordStatus{{Status: st}}
 		if st.Refused() {
 			r.stats.Refused[st]++
 			if c := r.counters[principal]; c != nil {

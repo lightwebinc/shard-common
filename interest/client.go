@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"os"
 	"sync"
@@ -112,7 +113,21 @@ type UpstreamInfo struct {
 	// Terms is the upstream's [ExtTerms] value, as last answered when asked
 	// for; nil when it sent none.
 	Terms []byte
-	Stats UpstreamStats
+	// Object is the proof object last handed over ([Client.HandOver]), if
+	// any.
+	Object *ObjectState
+	Stats  UpstreamStats
+}
+
+// ObjectState is how far a proof object handed over to one upstream has
+// got.
+type ObjectState struct {
+	Kind byte
+	Hash [32]byte // SHA-256 of the object
+	// Done: every piece is answered. Status is then the upstream's answer
+	// for the whole object: StatusOK when it keeps it.
+	Done   bool
+	Status Status
 }
 
 // UpstreamStats counts what a client has exchanged with one upstream.
@@ -130,6 +145,7 @@ type UpstreamStats struct {
 	Ignored    uint64 // datagrams from the upstream that matched nothing
 	Signature  uint64 // messages refused for their signature
 	SignErrors uint64 // messages not sent because signing failed
+	Pieces     uint64 // PROOF messages sent
 }
 
 const (
@@ -164,6 +180,38 @@ type batch struct {
 	topics []TopicID
 	vers   []uint32
 	adds   []bool
+	obj    *upObject // a PROOF batch: the object, and which piece
+	piece  int
+}
+
+// upObject is a proof object being handed to one upstream, piece by piece.
+// An upstream assembles one object per sender at a time.
+type upObject struct {
+	kind   byte
+	data   []byte
+	hash   [32]byte
+	pieces int
+	acked  []bool
+	sent   map[int]bool // pieces in flight
+	// again: every piece was answered with no status for the whole, so
+	// the upstream lost what it had assembled; the object was sent again.
+	again  bool
+	done   bool
+	status Status
+}
+
+// forget marks no piece in flight, when the batches that carried them are
+// dropped. Nil is no object.
+func (o *upObject) forget() {
+	if o != nil {
+		clear(o.sent)
+	}
+}
+
+func (o *upObject) reset() {
+	clear(o.acked)
+	clear(o.sent)
+	o.done, o.again, o.status = false, false, StatusPending
 }
 
 type upstream struct {
@@ -180,6 +228,7 @@ type upstream struct {
 	holding  bool // settled except for a sweep that is being held back
 	askTerms bool // the terms are to be asked for
 	terms    []byte
+	obj      *upObject
 
 	topics     map[TopicID]*upTopic
 	queue      []TopicID // to say now
@@ -427,8 +476,109 @@ func (c *Client) Upstreams() []UpstreamInfo {
 			Held: int(u.heldCount), Tracked: len(u.topics), InFlight: len(u.inflight),
 			Scope: u.scope, Lifetimes: u.life, Terms: u.terms, Stats: u.stats,
 		}
+		if o := u.obj; o != nil {
+			out[i].Object = &ObjectState{Kind: o.kind, Hash: o.hash, Done: o.done, Status: o.status}
+		}
 	}
 	return out
+}
+
+// ErrUnsigned is HandOver on a client that does not sign: PROOF is wire
+// version 1, which only a signing client speaks.
+var ErrUnsigned = errors.New("interest: a proof object needs a signing client")
+
+// HandOver hands a proof object, such as a sheet of stamps, to every
+// upstream in PROOF messages, and keeps at it through loss until each has
+// answered for the whole object ([UpstreamInfo].Object). It replaces an
+// object not yet finished. An upstream that restarts (a new token) is
+// handed it again, since what it held went with its state.
+func (c *Client) HandOver(kind byte, object []byte) error {
+	if c.cfg.Sign == nil {
+		return ErrUnsigned
+	}
+	if len(object) == 0 || uint64(len(object)) > 0xFFFFFFFF {
+		return ErrTooLarge
+	}
+	c.mu.Lock()
+	n := (len(object) + MaxPiece - 1) / MaxPiece
+	data := bytes.Clone(object)
+	h := sha256.Sum256(data)
+	for _, u := range c.ups {
+		u.obj = &upObject{kind: kind, data: data, hash: h, pieces: n, acked: make([]bool, n),
+			sent: make(map[int]bool), status: StatusPending}
+	}
+	c.mu.Unlock()
+	c.signal()
+	return nil
+}
+
+// sendPiece sends the first piece of the object not answered and not in
+// flight. It reports whether it sent one.
+func (c *Client) sendPiece(u *upstream, now int64, out *[]Datagram) bool {
+	o := u.obj
+	if o == nil || o.done {
+		return false
+	}
+	i := 0
+	for ; i < o.pieces && (o.acked[i] || o.sent[i]); i++ {
+	}
+	if i == o.pieces {
+		return false
+	}
+	off := i * MaxPiece
+	end := min(off+MaxPiece, len(o.data))
+	b := &batch{seq: c.takeSeq(u), sentAt: now, obj: o, piece: i}
+	m := Proof{
+		Header: Header{Version: c.version(), Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq},
+		Kind:   o.kind, Total: uint32(len(o.data)), Offset: uint32(off), Hash: o.hash, Piece: o.data[off:end], //nolint:gosec // bounded by HandOver
+	}
+	data, err := m.Append(nil)
+	if err != nil {
+		return false
+	}
+	data = c.seal(u, b, data)
+	o.sent[i] = true
+	u.inflight[b.seq] = b
+	u.stats.Pieces++
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
+	return true
+}
+
+// pieceAck applies the answer to a PROOF. A status is the upstream's
+// answer for the whole object; a piece answered without one is kept.
+func (c *Client) pieceAck(u *upstream, a *Ack, b *batch) {
+	o := b.obj
+	if o != u.obj || o.done {
+		return // replaced, or answered already
+	}
+	if a.Result != ResultOK {
+		delete(o.sent, b.piece)
+		return
+	}
+	delete(o.sent, b.piece)
+	o.acked[b.piece] = true
+	if len(a.Statuses) > 0 {
+		o.done, o.status = true, a.Statuses[0].Status
+		return
+	}
+	for _, ok := range o.acked {
+		if !ok {
+			return
+		}
+	}
+	// Every piece is answered, but none with the object's status: the
+	// upstream dropped what it had assembled (it forgot the session) before
+	// the last piece arrived. Send it all again, once; an upstream that
+	// still answers no status is one that keeps an object without saying
+	// so.
+	if !o.again {
+		o.again = true
+		clear(o.acked)
+		return
+	}
+	o.done, o.status = true, StatusOK
 }
 
 // Poke acts on a RESYNC from an upstream, as one that reaches the sending
@@ -548,6 +698,7 @@ func (c *Client) Farewell() []Datagram {
 		}
 		u.token = 0
 		u.inflight = make(map[uint64]*batch)
+		u.obj.forget() // the pieces in flight went with the batches
 	}
 	return out
 }
@@ -816,6 +967,7 @@ func (c *Client) beginSync(u *upstream, now int64) {
 	u.digestDue = false
 	u.since = u.nextSeq
 	u.inflight = make(map[uint64]*batch)
+	u.obj.forget() // the pieces in flight went with the batches
 	u.probing = false
 	u.queue = u.queue[:0]
 	u.later = u.later[:0]
@@ -916,6 +1068,11 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 		u.stats.Tokens++
 		u.token = a.Token
 		u.askTerms = true
+		if u.obj != nil {
+			// A new session upstream: what it assembled or kept for the
+			// old one is gone.
+			u.obj.reset()
+		}
 		u.probing = false
 		u.scoped = false
 		c.requeue(u, b)
@@ -976,6 +1133,10 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 		return
 	}
 
+	if b.obj != nil {
+		c.pieceAck(u, a, b)
+		return
+	}
 	if b.digest {
 		c.handleDigestAck(u, a, b, now)
 		return
@@ -1196,6 +1357,9 @@ func (c *Client) clampRTO(d time.Duration) time.Duration {
 
 // requeue puts back what an unanswered or unapplied datagram carried.
 func (c *Client) requeue(u *upstream, b *batch) {
+	if b.obj != nil {
+		delete(b.obj.sent, b.piece)
+	}
 	for i, id := range b.topics {
 		t := u.topics[id]
 		if t == nil {
@@ -1290,6 +1454,9 @@ func (c *Client) pollUpstream(u *upstream, now int64, out *[]Datagram) int64 {
 			} else {
 				earlier(u.nextRefresh)
 			}
+		}
+		// A proof object goes first: the records that name it wait on it.
+		for len(u.inflight) < c.cfg.Window && c.sendPiece(u, now, out) {
 		}
 		for len(u.inflight) < c.cfg.Window {
 			sent, wait := c.sendAnnounce(u, now, out)
