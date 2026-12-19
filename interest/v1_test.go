@@ -461,3 +461,48 @@ func TestUnsignableMessageIsNotSent(t *testing.T) {
 		t.Fatalf("an unsigned message was sent: %d datagrams", r.Stats().Datagrams)
 	}
 }
+
+// A sender refused for its key keeps asking slowly; once the hop takes the
+// key (the customer registered it) and pokes, the sender replays at once
+// instead of at the end of its pause.
+func TestPokeEndsTheSignaturePause(t *testing.T) {
+	auth := &toyAuth{allowed: map[string]bool{"k1": true}}
+	n, c, r := signedPair(t, auth, &testPolicy{}, toySign("k2"))
+	c.Add(topic("rotated"))
+	n.kick()
+	n.run(time.Second)
+	if r.IsLive("p", topic("rotated")) || c.Upstreams()[0].Stats.Signature == 0 {
+		t.Fatal("an unlisted key was not refused")
+	}
+	auth.mu.Lock()
+	auth.allowed["k2"] = true
+	auth.mu.Unlock()
+	n.run(time.Second)
+	if r.IsLive("p", topic("rotated")) {
+		t.Fatal("the pause did not hold before the poke")
+	}
+	c.Poke(rcvAddr, n.now)
+	n.kick()
+	n.run(2 * time.Second)
+	if !r.IsLive("p", topic("rotated")) {
+		t.Fatalf("not live 2 s after the poke: %+v", c.Upstreams()[0])
+	}
+}
+
+// A Busy pause is the hop's back-pressure: a poke, which anyone can send,
+// does not end it.
+func TestPokeLeavesABusyPause(t *testing.T) {
+	c := NewClient(ClientConfig{SenderID: 79, Upstreams: []netip.AddrPort{rcvAddr}})
+	now := time.Unix(1_700_000_000, 0)
+	u := c.ups[0]
+	u.pausedUntil, u.pauseConfig = now.Add(10*time.Second).UnixNano(), false
+	c.Poke(rcvAddr, now)
+	if u.pausedUntil != now.Add(10*time.Second).UnixNano() {
+		t.Fatal("a poke ended a Busy pause")
+	}
+	u.pauseConfig = true
+	c.Poke(rcvAddr, now.Add(2*time.Second))
+	if u.pausedUntil > now.Add(2*time.Second).UnixNano() {
+		t.Fatal("a poke did not end a refusal pause")
+	}
+}
