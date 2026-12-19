@@ -733,6 +733,11 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 		s = nil // forgotten meanwhile; answer without its state
 	} else if s.lastProof == a.hash {
 		s.lastSt = st
+		if st == StatusProofUnknown {
+			// Refused for now: the object sent again is assembled and asked
+			// about again, not answered from memory.
+			s.hasLast = false
+		}
 	}
 	// The piece that finishes an object always carries the object's status,
 	// OK included, so a sender knows the whole arrived and was decided.

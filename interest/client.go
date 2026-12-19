@@ -1159,6 +1159,11 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 			t.sentSeq = 0
 		}
 		st := statuses[uint16(i)]
+		if st == StatusProofRequired || st == StatusProofRefused {
+			// The hop's terms may have changed (a higher floor, a new
+			// door): read them again with the next message.
+			u.askTerms = true
+		}
 		if t.heldSeq == 0 || SeqNewer(b.seq, t.heldSeq) {
 			t.heldSeq = b.seq
 			t.unsure = false

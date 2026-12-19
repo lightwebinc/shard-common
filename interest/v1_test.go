@@ -824,3 +824,66 @@ func TestHandOverAfterTheAssemblyIsLost(t *testing.T) {
 		t.Fatalf("lost %v, object %+v, objects %d", lost, o, got)
 	}
 }
+
+// TestObjectRefusedForNowIsAskedAgain: an object the authorizer refused for
+// now is asked about again when it is sent again.
+func TestObjectRefusedForNowIsAskedAgain(t *testing.T) {
+	auth := &toyAuth{open: true, objSt: StatusProofUnknown}
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth})
+	now := time.Unix(1_700_000_000, 0)
+	tok := r.token(cliAddr, 9)
+	obj := []byte("object")
+	h := sha256.Sum256(obj)
+	send := func(seq uint64) Status {
+		m := Proof{Header: Header{Version: Version, SenderID: 9, Token: tok, Seq: seq}, Kind: ObjectSheet,
+			Total: uint32(len(obj)), Hash: h, Piece: obj}
+		b, _ := m.Append(nil)
+		a, err := DecodeAck(r.Handle(cliAddr, b, now))
+		if err != nil || len(a.Statuses) != 1 {
+			t.Fatalf("answer %+v %v", a, err)
+		}
+		return a.Statuses[0].Status
+	}
+	if st := send(1); st != StatusProofUnknown {
+		t.Fatalf("first: %v", st)
+	}
+	auth.mu.Lock()
+	auth.objSt = StatusOK
+	auth.mu.Unlock()
+	if st := send(2); st != StatusOK {
+		t.Fatalf("sent again: %v", st)
+	}
+	// A final answer is kept: the same object again is answered from memory.
+	auth.mu.Lock()
+	auth.objSt = StatusProofRefused
+	asked := len(auth.objects)
+	auth.mu.Unlock()
+	if st := send(3); st != StatusOK || len(auth.objects) != asked {
+		t.Fatalf("a kept answer: %v, asked %d -> %d", st, asked, len(auth.objects))
+	}
+}
+
+// TestTermsReadAgainAfterAProofRefusal: a proof refusal makes the client
+// read the hop's terms again, so a changed floor reaches it.
+func TestTermsReadAgainAfterAProofRefusal(t *testing.T) {
+	auth := &toyAuth{terms: []byte("terms-1"), admit: map[TopicID]Status{topic("x"): StatusProofRefused}}
+	n, c, _ := signedPair(t, auth, &testPolicy{listed: map[TopicID]bool{}, quota: 0}, toySign("k"))
+	c.Add(topic("a"))
+	n.kick()
+	n.run(time.Second)
+	if got := string(c.Upstreams()[0].Terms); got != "terms-1" {
+		t.Fatalf("terms %q", got)
+	}
+	auth.mu.Lock()
+	auth.terms = []byte("terms-2")
+	auth.mu.Unlock()
+	c.Set(topic("x"), AppendProof(nil, ProofCarrier, []byte("stamp")))
+	n.kick()
+	n.run(time.Second)
+	c.Add(topic("y")) // the next message asks
+	n.kick()
+	n.run(time.Second)
+	if got := string(c.Upstreams()[0].Terms); got != "terms-2" {
+		t.Fatalf("terms after a refusal %q", got)
+	}
+}
