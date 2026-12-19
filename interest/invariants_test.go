@@ -46,7 +46,7 @@ func receiverInvariants(r *Receiver) error {
 		if len(ps.live) == 0 {
 			return fmt.Errorf("principal %q kept with nothing live", p)
 		}
-		metered := 0
+		metered, bought := 0, 0
 		for id, le := range ps.live {
 			if le.refs == 0 || le.refs != refs[p][id] {
 				return fmt.Errorf("principal %q: %d references recorded, %d senders hold the topic", p, le.refs, refs[p][id])
@@ -54,10 +54,19 @@ func receiverInvariants(r *Receiver) error {
 			if le.metered {
 				metered++
 			}
+			if le.bought {
+				if !le.metered {
+					return fmt.Errorf("principal %q: a bought topic is not metered", p)
+				}
+				bought++
+			}
 			live++
 		}
 		if metered != ps.metered {
 			return fmt.Errorf("principal %q: %d metered topics, the counter says %d", p, metered, ps.metered)
+		}
+		if bought != ps.bought {
+			return fmt.Errorf("principal %q: %d bought topics, the counter says %d", p, bought, ps.bought)
 		}
 	}
 	for p, m := range refs {

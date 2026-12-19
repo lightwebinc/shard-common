@@ -241,7 +241,7 @@ func TestVersionZeroStillServed(t *testing.T) {
 func TestAdmitDecidesMeteredTopics(t *testing.T) {
 	free, paid, ending, none := topic("free"), topic("paid"), topic("ending"), topic("none")
 	auth := &toyAuth{admit: map[TopicID]Status{none: StatusProofRequired, ending: StatusProofEnding}}
-	pol := &testPolicy{listed: map[TopicID]bool{free: true}, quota: -1}
+	pol := &testPolicy{listed: map[TopicID]bool{free: true}, quota: 0} // every metered topic is past the quota
 	n, c, r := signedPair(t, auth, pol, toySign("k"))
 	c.Add(free)
 	c.Add(none)
@@ -265,6 +265,112 @@ func TestAdmitDecidesMeteredTopics(t *testing.T) {
 	r.Reevaluate("p", n.now)
 	if r.IsLive("p", paid) || !r.IsLive("p", free) {
 		t.Fatal("re-evaluation kept a topic whose admission ended")
+	}
+}
+
+func boughtOf(r *Receiver, p string) (metered, bought int) {
+	for _, st := range r.PrincipalStats() {
+		if st.Principal == p {
+			return st.Metered, st.Bought
+		}
+	}
+	return 0, 0
+}
+
+// TestQuotaThenBought: the quota's slots need nothing; past them the
+// authorizer sells topics, which do not fill the quota, and one whose
+// admission ends takes a free slot or goes.
+func TestQuotaThenBought(t *testing.T) {
+	a, b, c3, d := topic("a"), topic("b"), topic("c"), topic("d")
+	auth := &toyAuth{admit: map[TopicID]Status{a: StatusProofRequired, b: StatusProofRequired, d: StatusProofRequired}}
+	pol := &testPolicy{listed: map[TopicID]bool{}, quota: 1}
+	n, cl, r := signedPair(t, auth, pol, toySign("k"))
+	cl.Add(a) // inside the quota: the authorizer is not asked, though it would refuse
+	n.kick()
+	n.run(time.Second)
+	cl.Add(b) // past it with no proof
+	cl.Set(c3, AppendProof(nil, ProofCarrier, []byte("stamp")))
+	n.kick()
+	n.run(time.Second)
+	if !r.IsLive("p", a) || r.IsLive("p", b) || !r.IsLive("p", c3) {
+		t.Fatalf("live: %v", r.Live("p"))
+	}
+	if cl.Status(b) != StatusProofRequired {
+		t.Fatalf("past the quota with no proof: %v", cl.Status(b))
+	}
+	if m, bo := boughtOf(r, "p"); m != 2 || bo != 1 {
+		t.Fatalf("metered %d, bought %d", m, bo)
+	}
+	// The bought topic's admission ends while the quota is full: it goes.
+	auth.mu.Lock()
+	auth.admit[c3] = StatusProofRefused
+	auth.mu.Unlock()
+	r.Reevaluate("p", n.now)
+	if r.IsLive("p", c3) || !r.IsLive("p", a) {
+		t.Fatalf("after its admission ended: %v", r.Live("p"))
+	}
+	// Bought again; then a slot frees and the admission ends: it stays, in the slot.
+	auth.mu.Lock()
+	auth.admit[c3] = StatusOK
+	auth.mu.Unlock()
+	cl.Set(c3, AppendProof(nil, ProofCarrier, []byte("stamp2")))
+	n.kick()
+	n.run(time.Second)
+	cl.Remove(a)
+	n.kick()
+	n.run(time.Second)
+	auth.mu.Lock()
+	auth.admit[c3] = StatusProofRefused
+	asked := len(auth.proofs)
+	auth.mu.Unlock()
+	// Its next proof is not asked for: the free slot holds it first.
+	cl.Set(c3, AppendProof(nil, ProofCarrier, []byte("stamp3")))
+	n.kick()
+	n.run(time.Second)
+	auth.mu.Lock()
+	again := len(auth.proofs)
+	auth.mu.Unlock()
+	if again != asked || !r.IsLive("p", c3) {
+		t.Fatalf("a bought topic with a free slot: proofs %d -> %d, live %v", asked, again, r.IsLive("p", c3))
+	}
+	r.Reevaluate("p", n.now)
+	if !r.IsLive("p", c3) {
+		t.Fatal("a topic whose admission ended lost a free slot")
+	}
+	if m, bo := boughtOf(r, "p"); m != 1 || bo != 0 {
+		t.Fatalf("metered %d, bought %d", m, bo)
+	}
+	// The quota is full again: d past it.
+	cl.Add(d)
+	n.kick()
+	n.run(time.Second)
+	if r.IsLive("p", d) || cl.Status(d) != StatusProofRequired {
+		t.Fatalf("d: %v", cl.Status(d))
+	}
+}
+
+// TestAuthorizerSellingNothing: past the quota, an authorizer that sells
+// nothing leaves the quota's own refusal.
+func TestAuthorizerSellingNothing(t *testing.T) {
+	for _, c := range []struct {
+		quota int
+		want  Status
+	}{{1, StatusOverCap}, {0, StatusOutsideBound}} {
+		a, b := topic("a"), topic("b")
+		auth := &toyAuth{admit: map[TopicID]Status{a: StatusUnsupported, b: StatusUnsupported}}
+		n, cl, r := signedPair(t, auth, &testPolicy{listed: map[TopicID]bool{}, quota: c.quota}, toySign("k"))
+		cl.Add(a)
+		n.kick()
+		n.run(time.Second)
+		cl.Add(b)
+		n.kick()
+		n.run(time.Second)
+		if r.IsLive("p", b) || cl.Status(b) != c.want {
+			t.Fatalf("quota %d: %v, want %v", c.quota, cl.Status(b), c.want)
+		}
+		if c.quota == 1 && !r.IsLive("p", a) {
+			t.Fatalf("quota 1: the slot's topic is not live")
+		}
 	}
 }
 

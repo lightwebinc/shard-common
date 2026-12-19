@@ -23,7 +23,9 @@
 //
 // A receiver with an [Authorizer] checks the signature of every message
 // after the token, before any state changes, and asks the authorizer to
-// admit every topic its policy's bound counts against the quota. The
+// admit a topic past the policy's quota: a hop sells topics beyond what a
+// principal holds by right, and a topic so bought does not fill the quota.
+// The
 // signature covers the header, so the token and sequence number with it: a
 // signed message is good at one hop, from one address, once. A relay never
 // forwards a credential; it signs for itself upward. The cryptography, the

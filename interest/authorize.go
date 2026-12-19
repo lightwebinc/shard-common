@@ -16,14 +16,21 @@ type Authorizer interface {
 	// is called after the token proves the source address and before any
 	// state changes, without the receiver's lock held.
 	Verify(principal string, src netip.AddrPort, signed, sig []byte) (key []byte, ok bool)
-	// Admit decides a topic that the policy's bound counts against the
-	// quota ([BoundQuota]), for the key that signed. proof is the record's
-	// [ExtProof] value, or nil when it has none; a refresh with no proof
-	// asks whether an earlier admission still stands. It returns
-	// [StatusOK], [StatusProofEnding] (held, but renew), or a refusal such
-	// as [StatusProofRequired]. The quota still applies to what it admits.
-	// It is called with the receiver's lock held, like the policy, and must
-	// not call back into the receiver.
+	// Admit decides a topic past the policy's quota: one the bound counts
+	// against the quota ([BoundQuota]) when the principal's quota is full
+	// (or 0), for the key that signed. A topic it admits is bought: it does
+	// not fill the quota, and it is asked about again on every refresh and
+	// re-evaluation. proof is the record's [ExtProof] value, or nil when it
+	// has none; a refresh with no proof asks whether an earlier admission
+	// still stands. It returns [StatusOK], [StatusProofEnding] (held, but
+	// renew), [StatusUnsupported] when the hop sells nothing past the quota
+	// (the sender then hears the quota's own refusal), or a refusal such as
+	// [StatusProofRequired]. A bought topic whose admission ends takes a
+	// free slot of the quota if there is one, and a bought topic takes one
+	// as soon as one is free, before its proof is asked for again. Any
+	// status that is not a refusal admits the topic. A topic inside the quota is
+	// never asked about. It is called with the receiver's lock held, like
+	// the policy, and must not call back into the receiver.
 	Admit(principal string, key []byte, topic TopicID, proof []byte) Status
 	// Object takes a whole proof object a sender handed over in PROOF
 	// messages, its hash already checked. It returns [StatusOK] when the
