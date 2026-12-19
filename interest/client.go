@@ -159,7 +159,7 @@ type upTopic struct {
 	ext       []byte
 	ver       uint32 // bumped whenever the topic must be said (again)
 	ackVer    uint32 // the version the upstream has answered
-	extVer    uint32 // the version that first carried ext as it is now
+	extVer    uint32 // the version from which want and ext are as they are now
 	sentVer   uint32 // the version last put on the wire
 	sentSeq   uint64 // the datagram carrying it, while unanswered
 	heldSeq   uint64 // the datagram that last settled held and status
