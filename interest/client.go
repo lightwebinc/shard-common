@@ -129,7 +129,7 @@ type UpstreamStats struct {
 	Pokes      uint64
 	Ignored    uint64 // datagrams from the upstream that matched nothing
 	Signature  uint64 // messages refused for their signature
-	SignErrors uint64 // messages sent unsigned because signing failed
+	SignErrors uint64 // messages not sent because signing failed
 }
 
 const (
@@ -521,8 +521,9 @@ func (c *Client) Farewell() []Datagram {
 			Since:  seq,
 		}
 		data, _ := m.Append(nil)
-		data = c.seal(u, &batch{}, data)
-		out = append(out, Datagram{Addr: u.addr, Data: data})
+		if data = c.seal(u, &batch{}, data); data != nil {
+			out = append(out, Datagram{Addr: u.addr, Data: data})
+		}
 		u.token = 0
 		u.inflight = make(map[uint64]*batch)
 	}
@@ -546,8 +547,10 @@ func (c *Client) limit() int {
 }
 
 // seal signs an encoded message, and asks for the terms on it when they
-// are due. A message that cannot be signed goes unsigned, and the upstream
-// that needs a signature says so.
+// are due. It returns nil for a message that cannot be signed, which is
+// then not sent: it times out like a lost one and is said again. Sending it
+// unsigned instead would make a hop that also takes unsigned messages see a
+// new identity and drop what it holds for this sender.
 func (c *Client) seal(u *upstream, b *batch, data []byte) []byte {
 	if c.cfg.Sign == nil {
 		return data
@@ -557,9 +560,9 @@ func (c *Client) seal(u *upstream, b *batch, data []byte) []byte {
 		b.terms = true
 	}
 	sig, err := c.cfg.Sign(data)
-	if err != nil || len(sig) > MaxSignature {
+	if err != nil || len(sig) == 0 || len(sig) > MaxSignature {
 		u.stats.SignErrors++
-		return data
+		return nil
 	}
 	return AppendSignature(data, sig)
 }
@@ -1408,7 +1411,9 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 	}
 	u.inflight[b.seq] = b
 	u.stats.Announces++
-	*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
 	return true, wait
 }
 
@@ -1424,7 +1429,9 @@ func (c *Client) sendProbe(u *upstream, now int64, out *[]Datagram) {
 	u.inflight[b.seq] = b
 	u.probing = true
 	u.stats.Digests++
-	*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
 }
 
 func (c *Client) sendDigest(u *upstream, now int64, since uint64, count uint32, digest SetDigest, out *[]Datagram) {
@@ -1444,5 +1451,7 @@ func (c *Client) sendDigest(u *upstream, now int64, since uint64, count uint32, 
 	data = c.seal(u, b, data)
 	u.inflight[b.seq] = b
 	u.stats.Digests++
-	*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
 }

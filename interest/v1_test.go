@@ -361,3 +361,103 @@ func TestSignedAnnounceLeavesRoomForTheSignature(t *testing.T) {
 		}
 	}
 }
+
+func TestCapturedDatagramIsNotReplayedAfterTheSessionIsForgotten(t *testing.T) {
+	auth := &toyAuth{}
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth, SenderIdle: time.Minute})
+	now := time.Unix(1_700_000_000, 0)
+	r.Tick(now)
+	m := Announce{Header: Header{Version: Version, SenderID: 9, Token: r.token(cliAddr, 9), Seq: 1}, Records: []Record{{Topic: topic("x"), Lifetime: 30}}}
+	body, _ := m.Append(nil)
+	sig, _ := toySign("k")(body)
+	pkt := AppendSignature(body, sig)
+	if a, _ := DecodeAck(r.Handle(cliAddr, pkt, now)); a.Result != ResultOK {
+		t.Fatalf("first: %v", a.Result)
+	}
+	// The topic expires and the idle sender is forgotten.
+	for i := 1; i <= 5; i++ {
+		r.Tick(now.Add(time.Duration(i) * time.Minute))
+	}
+	if r.Stats().Senders != 0 {
+		t.Fatal("sender not forgotten")
+	}
+	a, _ := DecodeAck(r.Handle(cliAddr, pkt, now.Add(5*time.Minute)))
+	if a.Result != ResultToken || r.IsLive("p", topic("x")) {
+		t.Fatalf("replay after forget: %v live %v", a.Result, r.IsLive("p", topic("x")))
+	}
+}
+
+func TestTokenRollsOverForALiveSender(t *testing.T) {
+	// A sender that keeps talking adopts each new token and is never
+	// interrupted.
+	n := newSim(t, 11)
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, SenderIdle: 2 * time.Minute, Lifetimes: Lifetimes{Min: 10, Default: 30, Max: 120}})
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	c.Add(topic("y"))
+	n.kick()
+	for i := 0; i < 20; i++ {
+		n.run(30 * time.Second)
+		if !r.IsLive("p", topic("y")) {
+			t.Fatalf("lost the topic at step %d", i)
+		}
+	}
+	if c.Upstreams()[0].Stats.Syncs > 1 {
+		t.Fatalf("token roll caused replays: %+v", c.Upstreams()[0].Stats)
+	}
+}
+
+func TestOldKeyDatagramDoesNotEndTheNewKeySession(t *testing.T) {
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: &toyAuth{}})
+	now := time.Unix(1_700_000_000, 0)
+	tok := r.token(cliAddr, 9)
+	signed := func(key string, seq uint64, tp string) []byte {
+		m := Announce{Header: Header{Version: Version, SenderID: 9, Token: tok, Seq: seq}, Records: []Record{{Topic: topic(tp), Lifetime: 60}}}
+		b, _ := m.Append(nil)
+		sig, _ := toySign(key)(b)
+		return AppendSignature(b, sig)
+	}
+	old := signed("k1", 1, "a")
+	r.Handle(cliAddr, old, now)
+	r.Handle(cliAddr, signed("k2", 2, "b"), now)
+	if a, _ := DecodeAck(r.Handle(cliAddr, old, now)); a.Result != ResultStale || !r.IsLive("p", topic("b")) {
+		t.Fatalf("old key replay: %v live %v", a.Result, r.IsLive("p", topic("b")))
+	}
+}
+
+func TestLostAnswerToTheLastPiece(t *testing.T) {
+	auth := &toyAuth{open: true, objSt: StatusProofRefused}
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth})
+	now := time.Unix(1_700_000_000, 0)
+	obj := []byte("a sheet")
+	m := Proof{Header: Header{Version: Version, SenderID: 9, Token: r.token(cliAddr, 9), Seq: 1}, Kind: ObjectSheet,
+		Total: uint32(len(obj)), Hash: sha256.Sum256(obj), Piece: obj}
+	for seq := uint64(1); seq <= 2; seq++ {
+		m.Seq = seq
+		b, _ := m.Append(nil)
+		a, _ := DecodeAck(r.Handle(cliAddr, b, now))
+		if len(a.Statuses) != 1 || a.Statuses[0].Status != StatusProofRefused {
+			t.Fatalf("try %d: %+v", seq, a.Statuses)
+		}
+	}
+	if len(auth.objects) != 1 {
+		t.Fatalf("object checked %d times", len(auth.objects))
+	}
+}
+
+func TestUnsignableMessageIsNotSent(t *testing.T) {
+	n := newSim(t, 5)
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}})
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: func([]byte) ([]byte, error) {
+		return nil, errors.New("no key")
+	}})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	c.Add(topic("z"))
+	n.kick()
+	n.run(time.Second)
+	if r.Stats().Datagrams != 0 || c.Upstreams()[0].Stats.SignErrors == 0 {
+		t.Fatalf("an unsigned message was sent: %d datagrams", r.Stats().Datagrams)
+	}
+}

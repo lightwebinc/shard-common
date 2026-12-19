@@ -798,8 +798,8 @@ func ParseNotices(v []byte) ([]Notice, error) {
 // extension area is ext, which must be the tail of pkt as the decoders
 // return it. signed is every byte before the signature extension, sig its
 // value, and rest the area without it. A message without a signature
-// returns pkt, nil and ext. A signature that is not the last extension is
-// malformed.
+// returns pkt, nil and ext. A signature that is not the last extension, or
+// is empty, is malformed.
 func SplitSignature(pkt, ext []byte) (signed, sig, rest []byte, err error) {
 	if len(ext) == 0 {
 		return pkt, nil, nil, nil
@@ -814,6 +814,9 @@ func SplitSignature(pkt, ext []byte) (signed, sig, rest []byte, err error) {
 		}
 		if i != len(tlvs)-1 {
 			return nil, nil, nil, fmt.Errorf("%w: signature is not the last extension", ErrMalformed)
+		}
+		if len(t.Value) == 0 {
+			return nil, nil, nil, fmt.Errorf("%w: empty signature", ErrMalformed)
 		}
 		n := TLVHeaderSize + len(t.Value)
 		return pkt[:len(pkt)-n], t.Value, ext[:len(ext)-n], nil

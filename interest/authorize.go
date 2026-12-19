@@ -37,3 +37,7 @@ type Authorizer interface {
 
 // DefaultMaxProofObject is the largest proof object a receiver assembles.
 const DefaultMaxProofObject = 64 << 10
+
+// DefaultMaxProofBytes bounds what a receiver holds in unfinished proof
+// objects, over all senders.
+const DefaultMaxProofBytes = 16 << 20

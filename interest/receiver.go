@@ -113,12 +113,17 @@ type ReceiverConfig struct {
 	// MaxProofObject caps the proof objects a sender may hand over. It
 	// defaults to [DefaultMaxProofObject].
 	MaxProofObject int
+	// MaxProofBytes caps the bytes held in proof objects not yet whole,
+	// over all senders. It defaults to [DefaultMaxProofBytes].
+	MaxProofBytes int
 	// Lifetimes default to [DefaultLifetimes].
 	Lifetimes Lifetimes
 	// Secret keys the tokens. A receiver with a new secret holds nothing
 	// its senders trust, which is what makes a restart visible to them, so
 	// it is random unless set. Set it only to share one identity between
-	// processes that share state.
+	// processes that share state, including the last sequence number of each
+	// sender: a restart that keeps the secret but loses that state accepts a
+	// captured datagram again until its token's epoch passes.
 	Secret []byte
 	// MaxHops defaults to [DefaultMaxHops].
 	MaxHops uint8
@@ -198,7 +203,11 @@ type session struct {
 	key       senderKey
 	principal string
 	signer    string // the key that signs for the sender; "" when unsigned
+	ver       byte   // the wire version the sender speaks
 	proof     *assembly
+	lastProof [32]byte // the hash of the last object finished, and its outcome
+	lastSt    Status
+	hasLast   bool
 	addr      netip.AddrPort
 	lastSeq   uint64
 	seen      bool // lastSeq holds a sequence number
@@ -297,6 +306,14 @@ type Receiver struct {
 	noter     Noter
 	deliverer Deliverer
 	secret    []byte
+	period    int64 // nanoseconds in a token epoch
+
+	tokMu    sync.Mutex
+	anchor   int64
+	anchored bool
+	epoch    uint64
+
+	proofBytes int // held in unfinished proof objects, under mu
 
 	mu         sync.Mutex
 	sessions   map[senderKey]*session
@@ -330,12 +347,16 @@ func NewReceiver(cfg ReceiverConfig) *Receiver {
 	if cfg.MaxProofObject <= 0 {
 		cfg.MaxProofObject = DefaultMaxProofObject
 	}
+	if cfg.MaxProofBytes <= 0 {
+		cfg.MaxProofBytes = DefaultMaxProofBytes
+	}
 	if cfg.ChangeRate > 0 && cfg.ChangeBurst <= 0 {
 		cfg.ChangeBurst = int(cfg.ChangeRate) + 1
 	}
 	r := &Receiver{
 		cfg:        cfg,
 		auth:       cfg.Authorizer,
+		period:     max(int64(cfg.SenderIdle/2), int64(time.Second)),
 		secret:     cfg.Secret,
 		sessions:   make(map[senderKey]*session),
 		senders:    make(map[string]int),
@@ -355,15 +376,46 @@ func NewReceiver(cfg ReceiverConfig) *Receiver {
 	return r
 }
 
-// token is what this receiver issues to a sender at a source address: a
-// keyed hash of both, so it needs no state, cannot be guessed by a party
-// that cannot receive at the address, and changes with the secret.
+// token is what this receiver issues to a sender at a source address now:
+// a keyed hash of both and the current epoch, so it needs no state, cannot
+// be guessed by a party that cannot receive at the address, and changes
+// with the secret and with time.
+//
+// The epoch is half of SenderIdle, counted from the first time the receiver
+// is driven, and a token of the previous epoch is still accepted. A sender
+// that is heard from adopts the new token from its next answer; a sender
+// whose session was forgotten (idle for SenderIdle) holds a token at least
+// two epochs old, which is refused. So a captured datagram, signed or not,
+// cannot be replayed once the sequence number that guarded it is gone.
 func (r *Receiver) token(src netip.AddrPort, senderID uint64) uint64 {
-	var m [26]byte
+	r.tokMu.Lock()
+	e := r.epoch
+	r.tokMu.Unlock()
+	return r.tokenAt(src, senderID, e)
+}
+
+// advance moves the epoch to the one now falls in and returns it.
+func (r *Receiver) advance(now int64) uint64 {
+	r.tokMu.Lock()
+	defer r.tokMu.Unlock()
+	if !r.anchored {
+		r.anchor, r.anchored = now, true
+	}
+	if now > r.anchor {
+		if e := uint64((now - r.anchor) / r.period); e > r.epoch {
+			r.epoch = e
+		}
+	}
+	return r.epoch
+}
+
+func (r *Receiver) tokenAt(src netip.AddrPort, senderID, epoch uint64) uint64 {
+	var m [34]byte
 	a := src.Addr().As16()
 	copy(m[0:16], a[:])
 	binary.BigEndian.PutUint16(m[16:18], src.Port())
 	binary.BigEndian.PutUint64(m[18:26], senderID)
+	binary.BigEndian.PutUint64(m[26:34], epoch)
 	mac := hmac.New(sha256.New, r.secret)
 	mac.Write(m[:])
 	t := binary.BigEndian.Uint64(mac.Sum(nil)[:8])
@@ -399,10 +451,11 @@ func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 		b, _ := a.Append(nil)
 		return b
 	}
-	tok := r.token(src, h.SenderID)
-	if h.Token != tok {
+	epoch := r.advance(now.UnixNano())
+	tok := r.tokenAt(src, h.SenderID, epoch)
+	if h.Token != tok && (epoch == 0 || h.Token != r.tokenAt(src, h.SenderID, epoch-1)) {
 		r.count(func(s *ReceiverStats) { s.Datagrams++; s.TokensIssued++ })
-		a := Ack{Header: Header{Version: Version, Result: ResultToken, SenderID: h.SenderID, Token: tok, Seq: h.Seq}}
+		a := Ack{Header: Header{Version: h.Version, Result: ResultToken, SenderID: h.SenderID, Token: tok, Seq: h.Seq}}
 		b, _ := a.Append(nil)
 		return b
 	}
@@ -445,6 +498,17 @@ func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 	}
 	var key []byte
 	if r.auth != nil {
+		// A datagram already superseded is answered before its signature is
+		// checked, so replaying old ones costs the hop no verification.
+		r.mu.Lock()
+		if s := r.sessions[senderKey{src.Addr(), h.SenderID}]; s != nil && s.principal == principal && s.seen && !SeqNewer(h.Seq, s.lastSeq) {
+			r.stats.Datagrams++
+			r.stats.Stale++
+			b := r.ack(&h, tok, ResultStale, s, principal, nil, false)
+			r.mu.Unlock()
+			return b
+		}
+		r.mu.Unlock()
 		var ok bool
 		if key, ok = r.auth.Verify(principal, src, signed, sig); !ok {
 			r.mu.Lock()
@@ -541,6 +605,12 @@ func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 // instead of applying the message, if any. The lock is held.
 func (r *Receiver) open(src netip.AddrPort, h *Header, tok uint64, principal, signer string, nowNS int64) (*session, []byte) {
 	s := r.sessions[senderKey{src.Addr(), h.SenderID}]
+	if s != nil && s.principal == principal && s.seen && !SeqNewer(h.Seq, s.lastSeq) {
+		// Old, whoever signed it: an old datagram of another key must not
+		// end the session of the current one.
+		r.stats.Stale++
+		return s, r.ack(h, tok, ResultStale, s, principal, nil, false)
+	}
 	if s != nil && (s.principal != principal || s.signer != signer) {
 		// The address now belongs to another principal, or the sender now
 		// signs with another key. What it held was held for the old one.
@@ -570,14 +640,11 @@ func (r *Receiver) open(src netip.AddrPort, h *Header, tok uint64, principal, si
 	}
 	s.addr = src
 	s.heard = nowNS
+	s.ver = h.Version
 
 	if h.Hops > r.cfg.MaxHops {
 		r.stats.HopLimited++
 		return s, r.ack(h, tok, ResultHopLimit, s, principal, nil, false)
-	}
-	if s.seen && !SeqNewer(h.Seq, s.lastSeq) {
-		r.stats.Stale++
-		return s, r.ack(h, tok, ResultStale, s, principal, nil, false)
 	}
 	s.lastSeq = h.Seq
 	s.seen = true
@@ -605,18 +672,39 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 	}
 	r.stats.ProofPieces++
 	a := s.proof
+	if a == nil && s.hasLast && s.lastProof == m.Hash {
+		// A piece of the object just finished, sent again because its answer
+		// was lost: answer as before.
+		var st []RecordStatus
+		if s.lastSt != StatusOK {
+			st = []RecordStatus{{Status: s.lastSt}}
+		}
+		b := r.ack(h, tok, ResultOK, s, principal, st, false)
+		r.mu.Unlock()
+		return b
+	}
 	if a == nil || a.kind != m.Kind || a.hash != m.Hash || len(a.buf) != int(m.Total) {
 		// A new object replaces one that was never finished.
+		r.dropAssembly(s)
+		if r.proofBytes+int(m.Total) > r.cfg.MaxProofBytes {
+			r.stats.Busy++
+			b := r.ack(h, tok, ResultBusy, s, principal, nil, false)
+			r.mu.Unlock()
+			return b
+		}
 		a = &assembly{kind: m.Kind, hash: m.Hash, buf: make([]byte, m.Total), have: make([]uint64, (m.Total+63)/64)}
 		s.proof = a
+		r.proofBytes += len(a.buf)
 	}
 	if !a.put(int(m.Offset), m.Piece) {
 		b := r.ack(h, tok, ResultOK, s, principal, nil, false)
 		r.mu.Unlock()
 		return b
 	}
-	s.proof = nil
+	r.dropAssembly(s)
+	s.lastProof, s.hasLast = a.hash, true
 	if sha256.Sum256(a.buf) != a.hash {
+		s.lastSt = StatusProofRefused
 		return refuse(StatusProofRefused)
 	}
 	signer := s.signer
@@ -628,6 +716,8 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 	r.stats.ProofObjects++
 	if r.sessions[s.key] != s {
 		s = nil // forgotten meanwhile; answer without its state
+	} else if s.lastProof == a.hash {
+		s.lastSt = st
 	}
 	var statuses []RecordStatus
 	if st != StatusOK {
@@ -642,6 +732,14 @@ func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
 	b := r.ack(h, tok, ResultOK, s, principal, statuses, false)
 	r.mu.Unlock()
 	return b
+}
+
+// dropAssembly frees an unfinished proof object. The lock is held.
+func (r *Receiver) dropAssembly(s *session) {
+	if s.proof != nil {
+		r.proofBytes -= len(s.proof.buf)
+		s.proof = nil
+	}
 }
 
 // apply applies one record to a sender's set and returns its status.
@@ -684,21 +782,6 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 		}
 		return st
 	}
-	// A topic the quota counts is admitted by the authorizer, by the proof
-	// the record carries or one it already holds. A free topic needs none.
-	admitted := StatusOK
-	if metered && r.auth != nil {
-		admitted = r.auth.Admit(s.principal, []byte(s.signer), rec.Topic, proof)
-		if admitted.Refused() {
-			if held {
-				r.remove(s, rec.Topic)
-			}
-			return admitted
-		}
-		if admitted != StatusProofEnding {
-			admitted = StatusOK
-		}
-	}
 	// A delivery address is kept only where the policy distributes and
 	// honors it, and held without it otherwise. Decided before the caps and
 	// the rate, so a refused address costs the sender nothing.
@@ -732,6 +815,24 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 			return StatusRateLimited
 		}
 		s.tokens--
+	}
+
+	// A topic the quota counts is admitted by the authorizer, by the proof
+	// the record carries or one it already holds. A free topic needs none.
+	// Asked last, so a stamp is never spent on a record a cap or the rate
+	// refuses.
+	admitted := StatusOK
+	if metered && r.auth != nil {
+		admitted = r.auth.Admit(s.principal, []byte(s.signer), rec.Topic, proof)
+		if admitted.Refused() {
+			if held {
+				r.remove(s, rec.Topic)
+			}
+			return admitted
+		}
+		if admitted != StatusProofEnding {
+			admitted = StatusOK
+		}
 	}
 
 	life := r.cfg.Lifetimes.Grant(rec.Lifetime)
@@ -770,8 +871,9 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 			return n
 		}
 	}
-	if note == StatusOK {
-		// Renewal is the least of the notes: the topic is served meanwhile.
+	if admitted == StatusProofEnding && (note == StatusOK || note == StatusAddressNotHonored) {
+		// Renewal outranks an address not honored: both are served, and a
+		// missed renewal ends the topic.
 		return admitted
 	}
 	return note
@@ -965,6 +1067,7 @@ func (r *Receiver) dropSession(s *session) {
 
 // forget stops tracking a sender that holds nothing.
 func (r *Receiver) forget(s *session) {
+	r.dropAssembly(s)
 	delete(r.sessions, s.key)
 	if n := r.senders[s.principal] - 1; n > 0 {
 		r.senders[s.principal] = n
@@ -1033,6 +1136,7 @@ func (r *Receiver) ack(h *Header, tok uint64, res Result, s *session, principal 
 // returns the RESYNC messages that are due. Call it about once a second.
 func (r *Receiver) Tick(now time.Time) []Datagram {
 	nowNS := now.UnixNano()
+	r.advance(nowNS)
 	var out []Datagram
 	r.mu.Lock()
 	for _, s := range r.sessions {
@@ -1063,7 +1167,7 @@ func (r *Receiver) Tick(now time.Time) []Datagram {
 		}
 		if s.poke {
 			s.poke = false
-			m := Resync{Header: Header{Version: Version, SenderID: s.key.id}}
+			m := Resync{Header: Header{Version: s.ver, SenderID: s.key.id}}
 			b, _ := m.Append(nil)
 			out = append(out, Datagram{Addr: s.addr, Data: b})
 		}
