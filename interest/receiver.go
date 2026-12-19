@@ -842,8 +842,8 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 	bought := false
 	if past {
 		admitted = r.auth.Admit(s.principal, []byte(s.signer), rec.Topic, proof)
-		if admitted == StatusUnsupported && st != StatusOK {
-			admitted = st
+		if admitted == StatusUnsupported {
+			admitted = quotaRefusal(r.cfg.Policy.Quota(s.principal))
 		}
 		switch {
 		case !admitted.Refused():
@@ -1012,6 +1012,11 @@ func (r *Receiver) judge(principal string, t TopicID) (st Status, metered, past 
 	ps := r.principals[principal]
 	if ps != nil {
 		if le := ps.live[t]; le != nil && le.metered {
+			// A bought topic takes a free slot before its proof is asked
+			// for again: nobody pays for what the quota holds by right.
+			if le.bought && r.unbuy(principal, t) {
+				return StatusOK, true, false
+			}
 			return StatusOK, true, le.bought
 		}
 	}
@@ -1019,11 +1024,15 @@ func (r *Receiver) judge(principal string, t TopicID) (st Status, metered, past 
 	if room(q, ps.unbought()) {
 		return StatusOK, true, false
 	}
-	st = StatusOverCap
+	return quotaRefusal(q), true, r.auth != nil
+}
+
+// quotaRefusal is what a sender hears for a topic past a full quota q.
+func quotaRefusal(q int) Status {
 	if q == 0 {
-		st = StatusOutsideBound
+		return StatusOutsideBound
 	}
-	return st, true, r.auth != nil
+	return StatusOverCap
 }
 
 // unbuy moves a bought topic into a free slot of the quota, if there is

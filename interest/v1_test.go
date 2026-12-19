@@ -321,7 +321,18 @@ func TestQuotaThenBought(t *testing.T) {
 	n.run(time.Second)
 	auth.mu.Lock()
 	auth.admit[c3] = StatusProofRefused
+	asked := len(auth.proofs)
 	auth.mu.Unlock()
+	// Its next proof is not asked for: the free slot holds it first.
+	cl.Set(c3, AppendProof(nil, ProofCarrier, []byte("stamp3")))
+	n.kick()
+	n.run(time.Second)
+	auth.mu.Lock()
+	again := len(auth.proofs)
+	auth.mu.Unlock()
+	if again != asked || !r.IsLive("p", c3) {
+		t.Fatalf("a bought topic with a free slot: proofs %d -> %d, live %v", asked, again, r.IsLive("p", c3))
+	}
 	r.Reevaluate("p", n.now)
 	if !r.IsLive("p", c3) {
 		t.Fatal("a topic whose admission ended lost a free slot")

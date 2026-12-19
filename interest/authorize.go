@@ -26,7 +26,9 @@ type Authorizer interface {
 	// renew), [StatusUnsupported] when the hop sells nothing past the quota
 	// (the sender then hears the quota's own refusal), or a refusal such as
 	// [StatusProofRequired]. A bought topic whose admission ends takes a
-	// free slot of the quota if there is one. A topic inside the quota is
+	// free slot of the quota if there is one, and a bought topic takes one
+	// as soon as one is free, before its proof is asked for again. Any
+	// status that is not a refusal admits the topic. A topic inside the quota is
 	// never asked about. It is called with the receiver's lock held, like
 	// the policy, and must not call back into the receiver.
 	Admit(principal string, key []byte, topic TopicID, proof []byte) Status
