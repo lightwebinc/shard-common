@@ -400,11 +400,16 @@ func TestProofObjectAssembly(t *testing.T) {
 		return a
 	}
 	// Out of order, with an overlap.
-	for _, p := range [][2]int{{1000, 1000}, {2000, 500}, {900, 200}, {0, 1000}} {
+	for i, p := range [][2]int{{1000, 1000}, {2000, 500}, {900, 200}, {0, 1000}} {
 		a := send(p[0], p[1], h, 2500)
-		if len(a.Statuses) != 0 {
+		// The piece that finishes the object carries its status, OK too.
+		if last := i == 3; (len(a.Statuses) != 0) != last || (last && a.Statuses[0].Status != StatusOK) {
 			t.Fatalf("piece %v: %+v", p, a.Statuses)
 		}
+	}
+	// Sent again after the object finished: the same answer.
+	if a := send(0, 1000, h, 2500); len(a.Statuses) != 1 || a.Statuses[0].Status != StatusOK {
+		t.Fatalf("finished object's piece again: %+v", a.Statuses)
 	}
 	if len(auth.objects) != 1 || !bytes.Equal(auth.objects[0], obj) || r.Stats().ProofObjects != 1 {
 		t.Fatalf("objects: %d", len(auth.objects))
@@ -709,5 +714,113 @@ func TestHandOverNeedsSigning(t *testing.T) {
 	s := NewClient(ClientConfig{SenderID: 1, Upstreams: []netip.AddrPort{rcvAddr}, Sign: toySign("k")})
 	if err := s.HandOver(ObjectSheet, nil); err == nil {
 		t.Fatal("an empty object")
+	}
+}
+
+// blockingAuth holds Object until released, to send a piece again while
+// the object is being decided.
+type blockingAuth struct {
+	toyAuth
+	in, out chan struct{}
+}
+
+func (a *blockingAuth) Object(p string, k []byte, kind byte, obj []byte) Status {
+	a.in <- struct{}{}
+	<-a.out
+	return StatusProofRefused
+}
+
+// TestPieceAgainWhileDeciding: a piece sent again while the authorizer
+// decides the object is not answered with a status it has not given.
+func TestPieceAgainWhileDeciding(t *testing.T) {
+	auth := &blockingAuth{toyAuth: toyAuth{open: true}, in: make(chan struct{}), out: make(chan struct{})}
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth})
+	now := time.Unix(1_700_000_000, 0)
+	tok := r.token(cliAddr, 9)
+	obj := []byte("object")
+	h := sha256.Sum256(obj)
+	msg := func(seq uint64) []byte {
+		m := Proof{Header: Header{Version: Version, SenderID: 9, Token: tok, Seq: seq}, Kind: ObjectSheet,
+			Total: uint32(len(obj)), Hash: h, Piece: obj}
+		b, _ := m.Append(nil)
+		return b
+	}
+	done := make(chan []byte)
+	go func() { done <- r.Handle(cliAddr, msg(1), now) }()
+	<-auth.in
+	if b := r.Handle(cliAddr, msg(2), now); b != nil {
+		a, _ := DecodeAck(b)
+		t.Fatalf("answered while deciding: %+v", a)
+	}
+	close(auth.out)
+	a, _ := DecodeAck(<-done)
+	if len(a.Statuses) != 1 || a.Statuses[0].Status != StatusProofRefused {
+		t.Fatalf("decided: %+v", a.Statuses)
+	}
+}
+
+// TestHandOverThroughAReplay: pieces in flight when a replay starts are
+// sent again, and the object finishes.
+func TestHandOverThroughAReplay(t *testing.T) {
+	auth := &toyAuth{}
+	n, c, _ := signedPair(t, auth, &testPolicy{}, toySign("k"))
+	c.Add(topic("a"))
+	n.kick()
+	n.run(time.Second)
+	n.loss = 1
+	if err := c.HandOver(ObjectSheet, make([]byte, 3*MaxPiece+1)); err != nil {
+		t.Fatal(err)
+	}
+	n.kick()
+	n.run(10 * time.Millisecond)
+	c.mu.Lock()
+	c.beginSync(c.ups[0], n.now.UnixNano())
+	c.mu.Unlock()
+	n.loss = 0
+	n.run(5 * time.Minute)
+	if o := c.Upstreams()[0].Object; !o.Done || o.Status != StatusOK {
+		t.Fatalf("object %+v", o)
+	}
+}
+
+// TestHandOverAfterTheAssemblyIsLost: an upstream that forgets a partial
+// object answers every piece with no status for the whole; the object is
+// sent again and finishes.
+func TestHandOverAfterTheAssemblyIsLost(t *testing.T) {
+	auth := &toyAuth{}
+	n := newSim(t, 7)
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth})
+	// One message in flight: the first piece is in and answered before the
+	// second is sent.
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: toySign("k"), Window: 1})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	lost := false
+	n.tap = func(_, to netip.AddrPort, data []byte) {
+		if to != rcvAddr || lost {
+			return
+		}
+		if m, err := DecodeProof(data); err == nil && m.Offset == uint32(MaxPiece) {
+			// The second piece arrives once the first is in: drop the
+			// assembly, as a forgotten session would.
+			r.mu.Lock()
+			for _, s := range r.sessions {
+				r.dropAssembly(s)
+			}
+			r.mu.Unlock()
+			lost = true
+		}
+	}
+	if err := c.HandOver(ObjectSheet, make([]byte, 2*MaxPiece)); err != nil {
+		t.Fatal(err)
+	}
+	c.Add(topic("a"))
+	n.kick()
+	n.run(time.Minute)
+	auth.mu.Lock()
+	got := len(auth.objects)
+	auth.mu.Unlock()
+	if o := c.Upstreams()[0].Object; !lost || !o.Done || o.Status != StatusOK || got != 1 {
+		t.Fatalf("lost %v, object %+v, objects %d", lost, o, got)
 	}
 }

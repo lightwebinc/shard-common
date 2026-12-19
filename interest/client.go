@@ -193,14 +193,25 @@ type upObject struct {
 	pieces int
 	acked  []bool
 	sent   map[int]bool // pieces in flight
+	// again: every piece was answered with no status for the whole, so
+	// the upstream lost what it had assembled; the object was sent again.
+	again  bool
 	done   bool
 	status Status
+}
+
+// forget marks no piece in flight, when the batches that carried them are
+// dropped. Nil is no object.
+func (o *upObject) forget() {
+	if o != nil {
+		clear(o.sent)
+	}
 }
 
 func (o *upObject) reset() {
 	clear(o.acked)
 	clear(o.sent)
-	o.done, o.status = false, StatusPending
+	o.done, o.again, o.status = false, false, StatusPending
 }
 
 type upstream struct {
@@ -557,6 +568,16 @@ func (c *Client) pieceAck(u *upstream, a *Ack, b *batch) {
 			return
 		}
 	}
+	// Every piece is answered, but none with the object's status: the
+	// upstream dropped what it had assembled (it forgot the session) before
+	// the last piece arrived. Send it all again, once; an upstream that
+	// still answers no status is one that keeps an object without saying
+	// so.
+	if !o.again {
+		o.again = true
+		clear(o.acked)
+		return
+	}
 	o.done, o.status = true, StatusOK
 }
 
@@ -677,6 +698,7 @@ func (c *Client) Farewell() []Datagram {
 		}
 		u.token = 0
 		u.inflight = make(map[uint64]*batch)
+		u.obj.forget() // the pieces in flight went with the batches
 	}
 	return out
 }
@@ -945,6 +967,7 @@ func (c *Client) beginSync(u *upstream, now int64) {
 	u.digestDue = false
 	u.since = u.nextSeq
 	u.inflight = make(map[uint64]*batch)
+	u.obj.forget() // the pieces in flight went with the batches
 	u.probing = false
 	u.queue = u.queue[:0]
 	u.later = u.later[:0]
