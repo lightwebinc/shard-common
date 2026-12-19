@@ -25,11 +25,19 @@ const (
 	MsgAck byte = 0x52
 	// MsgResync is a poke from upstream: send a DIGEST now.
 	MsgResync byte = 0x53
+	// MsgProof carries one piece of a proof object, downstream to upstream,
+	// and is answered with an ACK. Version 1.
+	MsgProof byte = 0x54
 )
 
-// Version is the wire version implemented by this package. Version 0 is a
-// draft and is not frozen.
-const Version byte = 0
+// Version is the highest wire version implemented by this package. Version
+// 1 adds the signature, terms and proof extensions, the PROOF message, the
+// signature result and the proof statuses to version 0. A receiver serves
+// both, and answers in the version it was spoken to. Neither is frozen.
+const Version byte = 1
+
+// Version0 is the wire version of BRC-223 as first merged.
+const Version0 byte = 0
 
 // Sizes, in bytes.
 const (
@@ -43,6 +51,15 @@ const (
 	DigestBodySize = 48
 	// AckBodySize follows the header of an ACK whose result carries a body.
 	AckBodySize = 60
+	// ProofBodySize follows the header of a PROOF, before its piece.
+	ProofBodySize = 46
+	// MaxSignature is the largest signature value a sender reserves room
+	// for: a BRC-77 signature to a specific verifier with the longest DER
+	// encoding (4 + 33 + 33 + 32 + 72). One to "anyone" is 32 bytes shorter.
+	MaxSignature = 174
+	// SignatureRoom is what a signed message reserves for its signature
+	// extension.
+	SignatureRoom = TLVHeaderSize + MaxSignature
 	// TLVHeaderSize is the type and length that precede an extension value.
 	TLVHeaderSize = 3
 	// MaxDatagram is the largest message a sender may emit: the IPv6 minimum
@@ -71,6 +88,9 @@ const (
 	// upstream compares nothing, refreshes nothing and removes nothing. A
 	// sender uses it to ask for the scope while it has no set to vouch for.
 	FlagProbe byte = 1 << 1
+	// FlagTermsWanted (ANNOUNCE, DIGEST, PROOF; version 1) asks the
+	// upstream to include its terms in the answer.
+	FlagTermsWanted byte = 1 << 2
 	// FlagNoticesTruncated (ACK) says more notices exist than fitted.
 	FlagNoticesTruncated byte = 1 << 0
 )
@@ -101,6 +121,9 @@ const (
 	// ResultHopLimit: not applied. The message crossed more relays than the
 	// upstream allows, which usually means relays are configured in a loop.
 	ResultHopLimit Result = 6
+	// ResultSignature: not applied. The message's signature is missing, does
+	// not verify, or is by a key this hop does not accept. Version 1.
+	ResultSignature Result = 7
 )
 
 // HasBody reports whether an ACK with this result carries the ACK body.
@@ -122,6 +145,8 @@ func (r Result) String() string {
 		return "version"
 	case ResultHopLimit:
 		return "hop_limit"
+	case ResultSignature:
+		return "signature"
 	}
 	return fmt.Sprintf("result_%d", byte(r))
 }
@@ -151,6 +176,17 @@ const (
 	// StatusBadAddress: refused. The delivery address does not parse, or is
 	// not one this hop may deliver to for this sender.
 	StatusBadAddress Status = 0x06
+	// StatusProofRequired: refused. This hop admits the topic only with a
+	// proof (a stamp, a channel, a contract) that the record did not carry.
+	// Version 1.
+	StatusProofRequired Status = 0x07
+	// StatusProofUnknown: refused for now. The proof names an object this
+	// hop does not hold, such as a sheet: send it in PROOF messages, then
+	// announce again. Version 1.
+	StatusProofUnknown Status = 0x08
+	// StatusProofRefused: refused. The proof does not admit the topic.
+	// Version 1.
+	StatusProofRefused Status = 0x09
 
 	// StatusAddressNotHonored: held. The delivery address is ignored and
 	// delivery is as provisioned.
@@ -160,6 +196,9 @@ const (
 	StatusUnserved Status = 0x81
 	// StatusUpstreamRefused: held at this relay, but refused upstream.
 	StatusUpstreamRefused Status = 0x82
+	// StatusProofEnding: held, and served, but the proof that admits it ends
+	// soon. Present a fresh one. Version 1.
+	StatusProofEnding Status = 0x83
 
 	// StatusPending is never sent. A sender uses it for a topic whose
 	// outcome it does not yet know.
@@ -173,7 +212,9 @@ func (s Status) Refused() bool { return s != StatusOK && s < 0x80 && s != Status
 func (s Status) Held() bool { return s == StatusOK || s >= 0x80 }
 
 // Served reports whether a stream can be expected for the topic.
-func (s Status) Served() bool { return s == StatusOK || s == StatusAddressNotHonored }
+func (s Status) Served() bool {
+	return s == StatusOK || s == StatusAddressNotHonored || s == StatusProofEnding
+}
 
 func (s Status) String() string {
 	switch s {
@@ -197,6 +238,14 @@ func (s Status) String() string {
 		return "unserved"
 	case StatusUpstreamRefused:
 		return "upstream_refused"
+	case StatusProofRequired:
+		return "proof_required"
+	case StatusProofUnknown:
+		return "proof_unknown"
+	case StatusProofRefused:
+		return "proof_refused"
+	case StatusProofEnding:
+		return "proof_ending"
 	case StatusPending:
 		return "pending"
 	}
@@ -224,10 +273,49 @@ const (
 	// ExtAssign, in an ACK, is where a topic will be found ([Assignment]).
 	ExtAssign byte = 0x04
 
-	// 0x05 (reach), 0x06 (terms) and 0x07 (signature) are reserved.
+	// 0x05 (reach) is reserved.
+
+	// ExtTerms, in an ACK, is what the hop offers and asks of this sender:
+	// its door key, the modes it accepts, its floor and period. The value is
+	// the hop's ([Authorizer.Terms]); this package does not read it. It is
+	// sent only when asked for ([FlagTermsWanted]). Version 1.
+	ExtTerms byte = 0x06
+	// ExtSignature is a signature over the message: every byte from the
+	// first to the start of this extension, which is the last of the
+	// message's own area (ANNOUNCE, DIGEST, PROOF). It is critical, so a hop
+	// that does not implement it refuses the message instead of skipping
+	// it. The value is the signer's ([Authorizer.Verify]); at 1BSV it is a
+	// BRC-77 signature. Version 1.
+	ExtSignature byte = 0x87
+	// ExtProof, in a record's area, is what admits the topic at this hop: a
+	// kind byte, then the value ([ProofCarrier], [ProofChannel],
+	// [ProofContract]). Critical. Version 1.
+	ExtProof byte = 0x88
 
 	// ExtCritical marks a type that must be understood.
 	ExtCritical byte = 0x80
+)
+
+// Kinds of an [ExtProof] value, its first byte.
+const (
+	// ProofCarrier: a postage carrier, made out to this hop.
+	ProofCarrier byte = 1
+	// ProofChannel: the id of a funded payment channel with this hop.
+	ProofChannel byte = 2
+	// ProofContract: the SHA-256 of a signed contract this hop holds.
+	ProofContract byte = 3
+)
+
+// Kinds of a proof object, carried in PROOF messages.
+const (
+	// ObjectSheet: a sheet of stamps with its Merkle path.
+	ObjectSheet byte = 1
+	// ObjectAddressCert: a certificate binding an address to a key.
+	ObjectAddressCert byte = 2
+	// ObjectContract: a signed contract.
+	ObjectContract byte = 3
+	// ObjectIdentity: evidence of who a key belongs to. Reserved.
+	ObjectIdentity byte = 4
 )
 
 // NoticeSize is one entry of an [ExtNotice] value: a TopicID and a status.
@@ -254,9 +342,9 @@ var (
 //	Offset  Size  Field
 //	  0      4    NetworkMagic  0xE3E1F3E8
 //	  4      2    ProtoVer      0x02BF
-//	  6      1    MsgType       0x50 ANNOUNCE, 0x51 DIGEST, 0x52 ACK, 0x53 RESYNC
+//	  6      1    MsgType       0x50 ANNOUNCE, 0x51 DIGEST, 0x52 ACK, 0x53 RESYNC, 0x54 PROOF
 //	  7      1    Flags
-//	  8      1    Version       wire version; 0 is the draft
+//	  8      1    Version       wire version: 0 or 1
 //	  9      1    Hops          relays between the farthest announcer and the sender
 //	 10      1    Result        ACK only
 //	 11      1    reserved
@@ -296,7 +384,7 @@ func DecodeHeader(b []byte) (Header, error) {
 		return h, ErrMagic
 	}
 	h.Type = b[6]
-	if h.Type < MsgAnnounce || h.Type > MsgResync {
+	if h.Type < MsgAnnounce || h.Type > MsgProof {
 		return h, ErrType
 	}
 	h.Flags = b[7]
@@ -704,4 +792,119 @@ func ParseNotices(v []byte) ([]Notice, error) {
 		v = v[NoticeSize:]
 	}
 	return out, nil
+}
+
+// SplitSignature separates the signature from a message whose own
+// extension area is ext, which must be the tail of pkt as the decoders
+// return it. signed is every byte before the signature extension, sig its
+// value, and rest the area without it. A message without a signature
+// returns pkt, nil and ext. A signature that is not the last extension is
+// malformed.
+func SplitSignature(pkt, ext []byte) (signed, sig, rest []byte, err error) {
+	if len(ext) == 0 {
+		return pkt, nil, nil, nil
+	}
+	tlvs, err := ParseTLVs(ext)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for i, t := range tlvs {
+		if t.Type != ExtSignature {
+			continue
+		}
+		if i != len(tlvs)-1 {
+			return nil, nil, nil, fmt.Errorf("%w: signature is not the last extension", ErrMalformed)
+		}
+		n := TLVHeaderSize + len(t.Value)
+		return pkt[:len(pkt)-n], t.Value, ext[:len(ext)-n], nil
+	}
+	return pkt, nil, ext, nil
+}
+
+// AppendSignature appends the signature extension. It must be the last
+// thing appended to a message, and sig is over every byte before it.
+func AppendSignature(dst, sig []byte) []byte { return AppendTLV(dst, ExtSignature, sig) }
+
+// AppendProof appends a proof extension to a record's area.
+func AppendProof(dst []byte, kind byte, value []byte) []byte {
+	n := 1 + len(value)
+	dst = append(dst, ExtProof, byte(n>>8), byte(n), kind)
+	return append(dst, value...)
+}
+
+// Proof is a PROOF message: one piece of a proof object. Pieces may arrive
+// in any order; the object is whole when every byte of Total has arrived,
+// and it is checked against Hash.
+//
+//	Offset  Size  Field
+//	 40       1   Kind      the object's kind
+//	 41       3   reserved
+//	 44       4   Total     the object's length
+//	 48       4   Offset    of this piece in the object
+//	 52      32   Hash      SHA-256 of the whole object
+//	 84       2   PieceLen
+//	 86       …   Piece, then extensions
+type Proof struct {
+	Header
+	Kind   byte
+	Total  uint32
+	Offset uint32
+	Hash   [32]byte
+	Piece  []byte
+	Ext    []byte
+}
+
+// MaxPiece is the largest piece a signed PROOF can carry.
+const MaxPiece = MaxDatagram - HeaderSize - ProofBodySize - SignatureRoom
+
+// Append encodes the message onto dst.
+func (m *Proof) Append(dst []byte) ([]byte, error) {
+	if len(m.Piece) > 0xFFFF || HeaderSize+ProofBodySize+len(m.Piece)+len(m.Ext) > MaxDatagram {
+		return dst, ErrTooLarge
+	}
+	h := m.Header
+	h.Type = MsgProof
+	h.Count = 0
+	h.Result = 0
+	dst = appendHeader(dst, &h)
+	dst = append(dst, m.Kind, 0, 0, 0)
+	dst = binary.BigEndian.AppendUint32(dst, m.Total)
+	dst = binary.BigEndian.AppendUint32(dst, m.Offset)
+	dst = append(dst, m.Hash[:]...)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(m.Piece)))
+	dst = append(dst, m.Piece...)
+	return append(dst, m.Ext...), nil
+}
+
+// DecodeProof decodes a PROOF. The piece and extensions alias b. A piece
+// that runs past its object is malformed.
+func DecodeProof(b []byte) (*Proof, error) {
+	h, err := DecodeHeader(b)
+	if err != nil {
+		return nil, err
+	}
+	if h.Type != MsgProof {
+		return nil, ErrType
+	}
+	if len(b) < HeaderSize+ProofBodySize {
+		return nil, ErrShort
+	}
+	p := b[HeaderSize:]
+	m := &Proof{Header: h, Kind: p[0]}
+	m.Total = binary.BigEndian.Uint32(p[4:8])
+	m.Offset = binary.BigEndian.Uint32(p[8:12])
+	copy(m.Hash[:], p[12:44])
+	n := int(binary.BigEndian.Uint16(p[44:46]))
+	p = p[ProofBodySize:]
+	if n > len(p) {
+		return nil, fmt.Errorf("%w: piece runs past the datagram", ErrMalformed)
+	}
+	if uint64(m.Offset)+uint64(n) > uint64(m.Total) {
+		return nil, fmt.Errorf("%w: piece runs past its object", ErrMalformed)
+	}
+	m.Piece = p[:n]
+	if len(p) > n {
+		m.Ext = p[n:]
+	}
+	return m, nil
 }

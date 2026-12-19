@@ -8,12 +8,26 @@
 // consumer, and it stops there. The fabric never carries it. State is soft:
 // an interest expires unless refreshed.
 //
-// # Draft status
+// # Versions
 //
-// The wire implemented here is version 0, a draft. It is not frozen and may
-// change without notice until the protocol is specified in a BRC. A receiver
-// answers a message of another version with [ResultVersion] and applies
-// nothing.
+// The protocol is BRC-223. Version 0 is the wire as first merged; version 1
+// adds admission: a signature over each ANNOUNCE, DIGEST and PROOF
+// ([ExtSignature]), a proof on a record ([ExtProof]), the hop's terms in an
+// ACK ([ExtTerms]), the PROOF message that hands a proof object over in
+// pieces, [ResultSignature], and the proof statuses. Neither is frozen. A
+// receiver serves both and answers in the version it was spoken to; it
+// answers a higher version with [ResultVersion] and applies nothing. A
+// [Client] speaks version 1 when it signs and version 0 otherwise.
+//
+// # Admission
+//
+// A receiver with an [Authorizer] checks the signature of every message
+// after the token, before any state changes, and asks the authorizer to
+// admit every topic its policy's bound counts against the quota. The
+// signature covers the header, so the token and sequence number with it: a
+// signed message is good at one hop, from one address, once. A relay never
+// forwards a credential; it signs for itself upward. The cryptography, the
+// keys a hop accepts and what a proof must show are the authorizer's.
 //
 // # Roles
 //

@@ -1,0 +1,363 @@
+package interest
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+)
+
+// A toy signer for tests: the signature is the key followed by the SHA-256
+// of the key and the signed bytes. It proves nothing, but it lets the tests
+// see exactly which bytes were signed, by whom, and tampering.
+func toySign(key string) func([]byte) ([]byte, error) {
+	return func(signed []byte) ([]byte, error) {
+		h := sha256.Sum256(append([]byte(key), signed...))
+		return append([]byte(key), h[:]...), nil
+	}
+}
+
+type toyAuth struct {
+	mu      sync.Mutex
+	allowed map[string]bool // keys accepted; nil accepts any signed key
+	open    bool            // unsigned messages are accepted too
+	admit   map[TopicID]Status
+	proofs  [][]byte // proof values seen by Admit
+	objects [][]byte
+	objSt   Status
+	terms   []byte
+}
+
+func (a *toyAuth) Verify(_ string, _ netip.AddrPort, signed, sig []byte) ([]byte, bool) {
+	if sig == nil {
+		return nil, a.open
+	}
+	if len(sig) < 32 {
+		return nil, false
+	}
+	key := sig[:len(sig)-32]
+	h := sha256.Sum256(append(bytes.Clone(key), signed...))
+	if !bytes.Equal(h[:], sig[len(sig)-32:]) {
+		return nil, false
+	}
+	if a.allowed != nil && !a.allowed[string(key)] {
+		return nil, false
+	}
+	return key, true
+}
+
+func (a *toyAuth) Admit(_ string, _ []byte, t TopicID, proof []byte) Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if proof != nil {
+		a.proofs = append(a.proofs, bytes.Clone(proof))
+	}
+	return a.admit[t]
+}
+
+func (a *toyAuth) Object(_ string, _ []byte, _ byte, obj []byte) Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.objects = append(a.objects, bytes.Clone(obj))
+	return a.objSt
+}
+
+func (a *toyAuth) Terms(string) []byte { return a.terms }
+
+func signedPair(t *testing.T, auth *toyAuth, pol *testPolicy, sign func([]byte) ([]byte, error)) (*simNet, *Client, *Receiver) {
+	n := newSim(t, 7)
+	r := NewReceiver(ReceiverConfig{Policy: pol, Authorizer: auth})
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: sign})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	return n, c, r
+}
+
+func TestSplitSignature(t *testing.T) {
+	m := Announce{Header: Header{Version: Version, SenderID: 1, Seq: 1}, Records: []Record{{Topic: topic("x"), Lifetime: 9}}}
+	body, _ := m.Append(nil)
+	pkt := AppendSignature(bytes.Clone(body), []byte("sig"))
+	a, err := DecodeAnnounce(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, sig, rest, err := SplitSignature(pkt, a.Ext)
+	if err != nil || !bytes.Equal(signed, body) || string(sig) != "sig" || len(rest) != 0 {
+		t.Fatalf("split: %x %q %x %v", signed, sig, rest, err)
+	}
+	// Another extension before the signature stays in the area.
+	m.Ext = AppendTLV(nil, 0x41, []byte{1})
+	body, _ = m.Append(nil)
+	pkt = AppendSignature(bytes.Clone(body), []byte("s"))
+	a, _ = DecodeAnnounce(pkt)
+	signed, sig, rest, err = SplitSignature(pkt, a.Ext)
+	if err != nil || !bytes.Equal(signed, body) || string(sig) != "s" || !bytes.Equal(rest, m.Ext) {
+		t.Fatalf("split with another extension: %v", err)
+	}
+	// A signature that is not last is malformed.
+	m.Ext = AppendTLV(AppendSignature(nil, []byte("s")), 0x41, nil)
+	pkt, _ = m.Append(nil)
+	a, _ = DecodeAnnounce(pkt)
+	if _, _, _, err := SplitSignature(pkt, a.Ext); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("signature not last: %v", err)
+	}
+	// None at all.
+	if s, sg, _, err := SplitSignature(body[:HeaderSize], nil); err != nil || sg != nil || len(s) != HeaderSize {
+		t.Fatal("unsigned")
+	}
+}
+
+func TestProofRoundTrip(t *testing.T) {
+	obj := bytes.Repeat([]byte{7}, 100)
+	m := Proof{Header: Header{Version: Version, SenderID: 5, Token: 6, Seq: 7}, Kind: ObjectSheet, Total: 100, Offset: 40,
+		Hash: sha256.Sum256(obj), Piece: obj[40:90], Ext: AppendTLV(nil, 0x41, []byte{2})}
+	b, err := m.Append(nil)
+	if err != nil || len(b) != HeaderSize+ProofBodySize+50+4 {
+		t.Fatalf("append: %d %v", len(b), err)
+	}
+	d, err := DecodeProof(b)
+	if err != nil || d.Kind != ObjectSheet || d.Total != 100 || d.Offset != 40 || d.Hash != m.Hash ||
+		!bytes.Equal(d.Piece, obj[40:90]) || !bytes.Equal(d.Ext, m.Ext) || d.Type != MsgProof {
+		t.Fatalf("decode: %+v %v", d, err)
+	}
+	m.Offset = 60 // 60 + 50 runs past 100
+	b, _ = m.Append(nil)
+	if _, err := DecodeProof(b); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("piece past object: %v", err)
+	}
+	if _, err := DecodeProof(b[:HeaderSize+10]); !errors.Is(err, ErrShort) {
+		t.Fatalf("short: %v", err)
+	}
+	if MaxPiece+HeaderSize+ProofBodySize+SignatureRoom != MaxDatagram {
+		t.Fatal("MaxPiece leaves no room for a signature")
+	}
+}
+
+func TestSignedModeAdmitsListedKeysOnly(t *testing.T) {
+	auth := &toyAuth{allowed: map[string]bool{"k1": true}, terms: []byte("terms-v")}
+	n, c, r := signedPair(t, auth, &testPolicy{}, toySign("k1"))
+	ts := topics("s", 50)
+	for _, x := range ts {
+		c.Add(x)
+	}
+	n.kick()
+	n.run(time.Second)
+	if got := r.Live("p"); len(got) != 50 {
+		t.Fatalf("signed client: %d live", len(got))
+	}
+	u := c.Upstreams()[0]
+	if !u.Synced || string(u.Terms) != "terms-v" {
+		t.Fatalf("upstream: synced %v terms %q", u.Synced, u.Terms)
+	}
+
+	// An unsigned client at another address is refused, and so is a key
+	// the hop does not list.
+	for _, sign := range []func([]byte) ([]byte, error){nil, toySign("k2")} {
+		addr := ap("[2001:db8::11]:40000")
+		if sign != nil {
+			addr = ap("[2001:db8::12]:40000")
+		}
+		c2 := NewClient(ClientConfig{SenderID: 78, Upstreams: []netip.AddrPort{rcvAddr}, Sign: sign})
+		n.addClient(addr, c2)
+		c2.Add(topic("intruder"))
+		n.kick()
+		n.run(time.Second)
+		if r.IsLive("p", topic("intruder")) || c2.Upstreams()[0].Stats.Signature == 0 {
+			t.Fatalf("refused client %v: live %v stats %+v", sign != nil, r.IsLive("p", topic("intruder")), c2.Upstreams()[0].Stats)
+		}
+		n.clients[addr].off = true
+	}
+	if r.Stats().BadSignatures == 0 {
+		t.Fatal("no signature refusals counted")
+	}
+}
+
+func TestTamperedSignedMessageIsRefused(t *testing.T) {
+	auth := &toyAuth{}
+	pol := &testPolicy{}
+	r := NewReceiver(ReceiverConfig{Policy: pol, Authorizer: auth})
+	now := time.Unix(1_700_000_000, 0)
+	tok := r.token(cliAddr, 9)
+	m := Announce{Header: Header{Version: Version, SenderID: 9, Token: tok, Seq: 1}, Records: []Record{{Topic: topic("x"), Lifetime: 60}}}
+	body, _ := m.Append(nil)
+	sig, _ := toySign("k")(body)
+	pkt := AppendSignature(bytes.Clone(body), sig)
+	bad := bytes.Clone(pkt)
+	bad[HeaderSize] ^= 1 // another topic
+	a, err := DecodeAck(r.Handle(cliAddr, bad, now))
+	if err != nil || a.Result != ResultSignature || r.IsLive("p", topic("x")) {
+		t.Fatalf("tampered: %+v %v", a, err)
+	}
+	a, err = DecodeAck(r.Handle(cliAddr, pkt, now))
+	if err != nil || a.Result != ResultOK || a.Version != Version || !r.IsLive("p", topic("x")) {
+		t.Fatalf("intact: %+v %v", a, err)
+	}
+	// The same datagram again is stale, so a captured one cannot be replayed.
+	if a, _ = DecodeAck(r.Handle(cliAddr, pkt, now)); a.Result != ResultStale {
+		t.Fatalf("replay: %v", a.Result)
+	}
+	// The same sender signing with another key starts over.
+	m.Seq = 2
+	m.Records = nil
+	body, _ = m.Append(nil)
+	sig, _ = toySign("other")(body)
+	if a, _ = DecodeAck(r.Handle(cliAddr, AppendSignature(body, sig), now)); a.Result != ResultOK || r.IsLive("p", topic("x")) {
+		t.Fatalf("new key: %v live %v", a.Result, r.IsLive("p", topic("x")))
+	}
+}
+
+func TestVersionZeroStillServed(t *testing.T) {
+	// A version 1 hop with no authorizer serves a version 0 sender, and a
+	// signing sender, whose signature it skips.
+	for _, sign := range []func([]byte) ([]byte, error){nil, toySign("k")} {
+		n := newSim(t, 3)
+		r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}})
+		c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: sign})
+		n.addReceiver(rcvAddr, r)
+		n.addClient(cliAddr, c)
+		var sawVersion byte = 0xFF
+		n.tap = func(from, _ netip.AddrPort, data []byte) {
+			if from == cliAddr {
+				h, _ := DecodeHeader(data)
+				sawVersion = h.Version
+			}
+		}
+		c.Add(topic("a"))
+		n.kick()
+		n.run(time.Second)
+		want := Version0
+		if sign != nil {
+			want = Version
+		}
+		if !r.IsLive("p", topic("a")) || sawVersion != want || !c.Upstreams()[0].Synced {
+			t.Fatalf("sign %v: live %v version %d", sign != nil, r.IsLive("p", topic("a")), sawVersion)
+		}
+	}
+}
+
+func TestAdmitDecidesMeteredTopics(t *testing.T) {
+	free, paid, ending, none := topic("free"), topic("paid"), topic("ending"), topic("none")
+	auth := &toyAuth{admit: map[TopicID]Status{none: StatusProofRequired, ending: StatusProofEnding}}
+	pol := &testPolicy{listed: map[TopicID]bool{free: true}, quota: -1}
+	n, c, r := signedPair(t, auth, pol, toySign("k"))
+	c.Add(free)
+	c.Add(none)
+	c.Add(ending)
+	c.Set(paid, AppendProof(nil, ProofCarrier, []byte("carrier")))
+	n.kick()
+	n.run(time.Second)
+	if !r.IsLive("p", free) || !r.IsLive("p", paid) || !r.IsLive("p", ending) || r.IsLive("p", none) {
+		t.Fatalf("live: %v", r.Live("p"))
+	}
+	if c.Status(none) != StatusProofRequired || c.Status(ending) != StatusProofEnding || !c.Status(ending).Served() {
+		t.Fatalf("statuses: %v %v", c.Status(none), c.Status(ending))
+	}
+	auth.mu.Lock()
+	if len(auth.proofs) != 1 || string(auth.proofs[0]) != "\x01carrier" {
+		t.Fatalf("proofs: %q", auth.proofs)
+	}
+	// The admission is withdrawn: re-evaluation drops the topic.
+	auth.admit[paid] = StatusProofRefused
+	auth.mu.Unlock()
+	r.Reevaluate("p", n.now)
+	if r.IsLive("p", paid) || !r.IsLive("p", free) {
+		t.Fatal("re-evaluation kept a topic whose admission ended")
+	}
+}
+
+func TestProofObjectAssembly(t *testing.T) {
+	auth := &toyAuth{open: true}
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth, MaxProofObject: 4000})
+	now := time.Unix(1_700_000_000, 0)
+	tok := r.token(cliAddr, 9)
+	obj := make([]byte, 2500)
+	for i := range obj {
+		obj[i] = byte(i * 7)
+	}
+	h := sha256.Sum256(obj)
+	seq := uint64(0)
+	send := func(off, n int, hash [32]byte, total uint32) *Ack {
+		seq++
+		m := Proof{Header: Header{Version: Version, SenderID: 9, Token: tok, Seq: seq}, Kind: ObjectSheet,
+			Total: total, Offset: uint32(off), Hash: hash, Piece: obj[off : off+n]}
+		b, err := m.Append(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := DecodeAck(r.Handle(cliAddr, b, now))
+		if err != nil || a.Result != ResultOK {
+			t.Fatalf("piece answer %+v %v", a, err)
+		}
+		return a
+	}
+	// Out of order, with an overlap.
+	for _, p := range [][2]int{{1000, 1000}, {2000, 500}, {900, 200}, {0, 1000}} {
+		a := send(p[0], p[1], h, 2500)
+		if len(a.Statuses) != 0 {
+			t.Fatalf("piece %v: %+v", p, a.Statuses)
+		}
+	}
+	if len(auth.objects) != 1 || !bytes.Equal(auth.objects[0], obj) || r.Stats().ProofObjects != 1 {
+		t.Fatalf("objects: %d", len(auth.objects))
+	}
+	// A wrong hash is refused once whole.
+	bad := h
+	bad[0] ^= 1
+	send(0, 1000, bad, 2500)
+	send(1000, 1000, bad, 2500)
+	if a := send(2000, 500, bad, 2500); len(a.Statuses) != 1 || a.Statuses[0].Status != StatusProofRefused {
+		t.Fatalf("bad hash: %+v", a.Statuses)
+	}
+	// Too large for this hop.
+	if a := send(0, 10, h, 5000); len(a.Statuses) != 1 || a.Statuses[0].Status != StatusProofRefused {
+		t.Fatalf("too large: %+v", a.Statuses)
+	}
+	// The authorizer's refusal reaches the sender.
+	auth.objSt = StatusProofRefused
+	send(0, 1000, h, 2500)
+	send(1000, 1000, h, 2500)
+	if a := send(2000, 500, h, 2500); len(a.Statuses) != 1 || a.Statuses[0].Status != StatusProofRefused {
+		t.Fatalf("authorizer refusal: %+v", a.Statuses)
+	}
+	// Version 0 has no PROOF, and a hop without an authorizer takes none.
+	m := Proof{Header: Header{Version: Version0, SenderID: 9, Token: tok, Seq: 99}, Total: 1, Piece: []byte{1}}
+	b, _ := m.Append(nil)
+	if a, _ := DecodeAck(r.Handle(cliAddr, b, now)); a.Result != ResultVersion {
+		t.Fatalf("version 0 proof: %v", a.Result)
+	}
+	plain := NewReceiver(ReceiverConfig{Policy: &testPolicy{}})
+	m.Version, m.Token = Version, plain.token(cliAddr, 9)
+	b, _ = m.Append(nil)
+	if a, _ := DecodeAck(plain.Handle(cliAddr, b, now)); len(a.Statuses) != 1 || a.Statuses[0].Status != StatusUnsupported {
+		t.Fatalf("no authorizer: %+v", a)
+	}
+}
+
+func TestSignedAnnounceLeavesRoomForTheSignature(t *testing.T) {
+	var sizes []int
+	auth := &toyAuth{}
+	n, c, _ := signedPair(t, auth, &testPolicy{}, func(signed []byte) ([]byte, error) {
+		return bytes.Repeat([]byte{1}, MaxSignature), nil // the largest; the toy auth refuses it
+	})
+	n.tap = func(from, _ netip.AddrPort, data []byte) {
+		if from == cliAddr {
+			sizes = append(sizes, len(data))
+		}
+	}
+	for _, x := range topics("big", 200) {
+		c.Add(x)
+	}
+	n.kick()
+	n.run(time.Second)
+	if len(sizes) == 0 {
+		t.Fatal("nothing sent")
+	}
+	for _, s := range sizes {
+		if s > MaxDatagram {
+			t.Fatalf("datagram of %d bytes", s)
+		}
+	}
+}

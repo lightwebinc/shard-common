@@ -57,7 +57,7 @@ func TestDecodeHeaderRejects(t *testing.T) {
 	if _, err := DecodeHeader(bad); !errors.Is(err, ErrMagic) {
 		t.Errorf("bad protocol version: %v", err)
 	}
-	for _, typ := range []byte{0x00, 0x02, 0x10, 0x12, 0x40, 0x4F, 0x54, 0xFF} {
+	for _, typ := range []byte{0x00, 0x02, 0x10, 0x12, 0x40, 0x4F, 0x55, 0xFF} {
 		bad = bytes.Clone(good)
 		bad[6] = typ
 		if _, err := DecodeHeader(bad); !errors.Is(err, ErrType) {

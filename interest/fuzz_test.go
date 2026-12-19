@@ -31,6 +31,9 @@ func fuzzSeeds(f *testing.F) {
 	f.Add(b)
 	b, _ = (&Resync{Header: Header{Version: Version, SenderID: 3}}).Append(nil)
 	f.Add(b)
+	prf := Proof{Header: Header{Version: Version, SenderID: 3, Token: 4, Seq: 7}, Kind: ObjectSheet, Total: 9, Offset: 2, Piece: []byte{1, 2, 3}}
+	b, _ = prf.Append(nil)
+	f.Add(AppendSignature(b, []byte("sig")))
 	f.Add([]byte{})
 	f.Add(bytes.Repeat([]byte{0xFF}, 64))
 }
@@ -73,6 +76,18 @@ func FuzzDecode(f *testing.F) {
 			back, err := DecodeDigest(out)
 			if err != nil || back.Since != m.Since || back.SetCount != m.SetCount || back.SetDigest != m.SetDigest || !bytes.Equal(back.Ext, m.Ext) {
 				t.Fatalf("digest did not survive a round trip: %v", err)
+			}
+		}
+		if m, err := DecodeProof(b); err == nil {
+			_, _, _, _ = SplitSignature(b, m.Ext)
+			out, err := m.Append(nil)
+			if err != nil {
+				t.Fatalf("a decoded proof does not encode: %v", err)
+			}
+			back, err := DecodeProof(out)
+			if err != nil || back.Kind != m.Kind || back.Total != m.Total || back.Offset != m.Offset || back.Hash != m.Hash ||
+				!bytes.Equal(back.Piece, m.Piece) || !bytes.Equal(back.Ext, m.Ext) {
+				t.Fatalf("proof did not survive a round trip: %v", err)
 			}
 		}
 		if m, err := DecodeAck(b); err == nil {
@@ -121,49 +136,55 @@ func FuzzReceiver(f *testing.F) {
 	fuzzSeeds(f)
 	sc, _ := NewScope(shard.DomainBEEF, 3, [16]byte{}, []uint16{0x1000, 0x1003, 0x1007})
 	src := netip.MustParseAddrPort("[2001:db8::10]:4000")
-	f.Fuzz(func(t *testing.T, b []byte) {
-		pol := &testPolicy{scope: sc, listOnly: true, quota: 3}
-		r := NewReceiver(ReceiverConfig{Policy: notingPolicy{pol}, Secret: []byte("fuzz"), MaxTopicsPerSender: 20})
-		now := time.Unix(1_700_000_000, 0)
-		// Split the input into datagrams and give each the right token, so
-		// that the fuzzer reaches the state machine instead of stopping at
-		// the token check.
-		for len(b) > 0 {
-			n := len(b)
-			if n > 2 {
-				n = 2 + int(binary.BigEndian.Uint16(b[:2]))%400
-				b = b[2:]
-				if n > len(b) {
-					n = len(b)
+	f.Fuzz(func(t *testing.T, in []byte) {
+		// Once without an authorizer and once with one that takes unsigned
+		// messages and proof objects, so PROOF and the proof paths are
+		// reached too.
+		for _, auth := range []Authorizer{nil, &toyAuth{open: true, admit: map[TopicID]Status{topic("a"): StatusProofRequired}}} {
+			b := in
+			pol := &testPolicy{scope: sc, listOnly: true, quota: 3}
+			r := NewReceiver(ReceiverConfig{Policy: notingPolicy{pol}, Authorizer: auth, Secret: []byte("fuzz"), MaxTopicsPerSender: 20, MaxProofObject: 2000})
+			now := time.Unix(1_700_000_000, 0)
+			// Split the input into datagrams and give each the right token, so
+			// that the fuzzer reaches the state machine instead of stopping at
+			// the token check.
+			for len(b) > 0 {
+				n := len(b)
+				if n > 2 {
+					n = 2 + int(binary.BigEndian.Uint16(b[:2]))%400
+					b = b[2:]
+					if n > len(b) {
+						n = len(b)
+					}
+				}
+				pkt := bytes.Clone(b[:n])
+				b = b[n:]
+				if h, err := DecodeHeader(pkt); err == nil {
+					binary.BigEndian.PutUint64(pkt[24:32], r.token(src, h.SenderID))
+				}
+				resp := r.Handle(src, pkt, now)
+				if resp != nil {
+					if len(resp) > MaxDatagram {
+						t.Fatalf("a %d-byte answer", len(resp))
+					}
+					if _, err := DecodeAck(resp); err != nil {
+						t.Fatalf("the receiver's own answer does not decode: %v", err)
+					}
+				}
+				now = now.Add(700 * time.Millisecond)
+				r.Tick(now)
+				if err := receiverInvariants(r); err != nil {
+					t.Fatal(err)
 				}
 			}
-			pkt := bytes.Clone(b[:n])
-			b = b[n:]
-			if h, err := DecodeHeader(pkt); err == nil {
-				binary.BigEndian.PutUint64(pkt[24:32], r.token(src, h.SenderID))
-			}
-			resp := r.Handle(src, pkt, now)
-			if resp != nil {
-				if len(resp) > MaxDatagram {
-					t.Fatalf("a %d-byte answer", len(resp))
-				}
-				if _, err := DecodeAck(resp); err != nil {
-					t.Fatalf("the receiver's own answer does not decode: %v", err)
-				}
-			}
-			now = now.Add(700 * time.Millisecond)
-			r.Tick(now)
+			r.Reevaluate("p", now)
+			r.Tick(now.Add(2 * time.Hour))
 			if err := receiverInvariants(r); err != nil {
 				t.Fatal(err)
 			}
-		}
-		r.Reevaluate("p", now)
-		r.Tick(now.Add(2 * time.Hour))
-		if err := receiverInvariants(r); err != nil {
-			t.Fatal(err)
-		}
-		if got := r.Stats().Topics; got != 0 {
-			t.Fatalf("%d topics outlived every lifetime", got)
+			if got := r.Stats().Topics; got != 0 {
+				t.Fatalf("%d topics outlived every lifetime", got)
+			}
 		}
 	})
 }

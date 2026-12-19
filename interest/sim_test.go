@@ -725,7 +725,7 @@ func TestReceiverIgnoresWhatItShould(t *testing.T) {
 
 	// Another version is answered with the version this receiver speaks,
 	// in a header and nothing else.
-	v1 := Announce{Header: Header{Version: 1, SenderID: 9, Seq: 1}, Records: []Record{{Topic: topic("x"), Lifetime: 1}}}
+	v1 := Announce{Header: Header{Version: Version + 1, SenderID: 9, Seq: 1}, Records: []Record{{Topic: topic("x"), Lifetime: 1}}}
 	vpkt, _ := v1.Append(nil)
 	resp := r.Handle(cliAddr, vpkt, now)
 	a, err := DecodeAck(resp)
