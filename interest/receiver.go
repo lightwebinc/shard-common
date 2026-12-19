@@ -247,13 +247,26 @@ func (a *assembly) put(off int, piece []byte) bool {
 type liveEntry struct {
 	refs    uint32
 	metered bool
+	bought  bool // admitted past the quota by the authorizer; implies metered
 	since   int64
 }
 
 type principalState struct {
 	live    map[TopicID]*liveEntry
 	metered int
+	bought  int // of the metered, how many the authorizer admitted past the quota
 }
+
+// unbought is how many metered topics fill the policy's quota.
+func (ps *principalState) unbought() int {
+	if ps == nil {
+		return 0
+	}
+	return ps.metered - ps.bought
+}
+
+// room says whether the quota q has a slot left for n topics filling it.
+func room(q, n int) bool { return q < 0 || n < q }
 
 // PrincipalStats is what a receiver holds and has done for one principal.
 // It exists while the principal has at least one sender.
@@ -263,6 +276,7 @@ type PrincipalStats struct {
 	Held        int    // topics held now, summed over its senders
 	Live        int    // distinct topics live now
 	Metered     int    // of those, how many count against the quota
+	Bought      int    // of those, how many the authorizer admitted past it
 	Adds        uint64 // topics that became held for a sender
 	Withdrawals uint64
 	Expiries    uint64
@@ -775,8 +789,8 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 	}
 	// Scope first: a topic this path does not deliver is not processed at
 	// all, so it is never charged against a bound, a cap or a rate.
-	st, metered := r.judge(s.principal, rec.Topic)
-	if st != StatusOK {
+	st, metered, past := r.judge(s.principal, rec.Topic)
+	if st != StatusOK && !past {
 		if held {
 			r.remove(s, rec.Topic)
 		}
@@ -817,21 +831,34 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 		s.tokens--
 	}
 
-	// A topic the quota counts is admitted by the authorizer, by the proof
-	// the record carries or one it already holds. A free topic needs none.
-	// Asked last, so a stamp is never spent on a record a cap or the rate
-	// refuses.
+	// A topic past the quota is admitted by the authorizer, by the proof
+	// the record carries or one it already holds; one inside the quota, or
+	// free, needs none. Asked last, so a stamp is never spent on a record a
+	// cap or the rate refuses. An authorizer that sells nothing past the
+	// quota answers StatusUnsupported, and the sender hears the quota's own
+	// refusal. A topic bought earlier whose admission has ended takes a
+	// slot of the quota if one is free.
 	admitted := StatusOK
-	if metered && r.auth != nil {
+	bought := false
+	if past {
 		admitted = r.auth.Admit(s.principal, []byte(s.signer), rec.Topic, proof)
-		if admitted.Refused() {
+		if admitted == StatusUnsupported && st != StatusOK {
+			admitted = st
+		}
+		switch {
+		case !admitted.Refused():
+			bought = true
+			if admitted != StatusProofEnding {
+				admitted = StatusOK
+			}
+		case st == StatusOK && r.unbuy(s.principal, rec.Topic):
+			// Bought earlier, held now in a slot of the quota.
+			admitted = StatusOK
+		default:
 			if held {
 				r.remove(s, rec.Topic)
 			}
 			return admitted
-		}
-		if admitted != StatusProofEnding {
-			admitted = StatusOK
 		}
 	}
 
@@ -853,7 +880,7 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 		c.adds++
 		c.held++
 		s.digest.Toggle(rec.Topic)
-		r.acquire(s.principal, rec.Topic, metered, now)
+		r.acquire(s.principal, rec.Topic, metered, bought, now)
 	}
 	if keep != old {
 		// After the topic is live, and the new address before the old one
@@ -967,36 +994,56 @@ func (r *Receiver) Deliveries(t TopicID) []Delivery {
 	return out
 }
 
-// judge decides whether a principal may hold a topic now, and whether it
-// would count against the quota.
-func (r *Receiver) judge(principal string, t TopicID) (Status, bool) {
+// judge decides whether a principal may hold a topic now, whether it
+// would count against the quota, and whether the authorizer must admit it
+// (past): a topic past the quota, or one it admitted so earlier. For a new
+// topic past the quota the status is the quota's refusal, which stands
+// unless the authorizer admits it.
+func (r *Receiver) judge(principal string, t TopicID) (st Status, metered, past bool) {
 	if sc := r.cfg.Policy.Scope(principal); sc != nil && !sc.Contains(t) {
-		return StatusNotServed, false
+		return StatusNotServed, false, false
 	}
 	switch r.cfg.Policy.Bound(principal, t) {
 	case BoundFree:
-		return StatusOK, false
+		return StatusOK, false, false
 	case BoundDenied:
-		return StatusOutsideBound, false
+		return StatusOutsideBound, false, false
 	}
 	ps := r.principals[principal]
 	if ps != nil {
 		if le := ps.live[t]; le != nil && le.metered {
-			return StatusOK, true
+			return StatusOK, true, le.bought
 		}
 	}
 	q := r.cfg.Policy.Quota(principal)
-	switch {
-	case q == 0:
-		return StatusOutsideBound, false
-	case q > 0 && ps != nil && ps.metered >= q:
-		return StatusOverCap, false
+	if room(q, ps.unbought()) {
+		return StatusOK, true, false
 	}
-	return StatusOK, true
+	st = StatusOverCap
+	if q == 0 {
+		st = StatusOutsideBound
+	}
+	return st, true, r.auth != nil
+}
+
+// unbuy moves a bought topic into a free slot of the quota, if there is
+// one, when its admission has ended.
+func (r *Receiver) unbuy(principal string, t TopicID) bool {
+	ps := r.principals[principal]
+	if ps == nil {
+		return false
+	}
+	le := ps.live[t]
+	if le == nil || !le.bought || !room(r.cfg.Policy.Quota(principal), ps.unbought()) {
+		return false
+	}
+	le.bought = false
+	ps.bought--
+	return true
 }
 
 // acquire records that one more sender of the principal holds the topic.
-func (r *Receiver) acquire(principal string, t TopicID, metered bool, now int64) {
+func (r *Receiver) acquire(principal string, t TopicID, metered, bought bool, now int64) {
 	ps := r.principals[principal]
 	if ps == nil {
 		ps = &principalState{live: make(map[TopicID]*liveEntry)}
@@ -1004,10 +1051,13 @@ func (r *Receiver) acquire(principal string, t TopicID, metered bool, now int64)
 	}
 	le := ps.live[t]
 	if le == nil {
-		le = &liveEntry{metered: metered, since: now}
+		le = &liveEntry{metered: metered, bought: bought, since: now}
 		ps.live[t] = le
 		if metered {
 			ps.metered++
+		}
+		if bought {
+			ps.bought++
 		}
 		r.stats.LiveTopics++
 		r.events = append(r.events, change{principal: principal, topic: t, live: true})
@@ -1018,7 +1068,15 @@ func (r *Receiver) acquire(principal string, t TopicID, metered bool, now int64)
 			ps.metered++
 		} else {
 			ps.metered--
+			if le.bought {
+				le.bought = false
+				ps.bought--
+			}
 		}
+	}
+	if bought && !le.bought {
+		le.bought = true
+		ps.bought++
 	}
 	le.refs++
 }
@@ -1048,6 +1106,9 @@ func (r *Receiver) remove(s *session, t TopicID) {
 	if le.refs == 0 {
 		if le.metered {
 			ps.metered--
+		}
+		if le.bought {
+			ps.bought--
 		}
 		delete(ps.live, t)
 		r.stats.LiveTopics--
@@ -1209,14 +1270,22 @@ func (r *Receiver) Reevaluate(principal string, now time.Time) {
 				le.metered = false
 				ps.metered--
 			}
+			if le.bought {
+				le.bought = false
+				ps.bought--
+			}
 		case BoundQuota:
 			if !le.metered {
 				le.metered = true
 				ps.metered++
 			}
-			metered = append(metered, t)
+			if !le.bought {
+				metered = append(metered, t)
+			}
 		}
 	}
+	// The quota bounds the topics that fill it; bought ones are the
+	// authorizer's, asked below.
 	if q := r.cfg.Policy.Quota(principal); q >= 0 && len(metered) > q {
 		// Keep the topics that have been live longest. The TopicID breaks
 		// ties so the outcome does not depend on map order.
@@ -1269,13 +1338,17 @@ func (r *Receiver) Reevaluate(principal string, now time.Time) {
 			}
 		}
 		// The admissions the authorizer gave, asked again: one that no longer
-		// stands, such as a stamp past its period, takes its record with it.
+		// stands, such as a stamp past its period, takes a free slot of the
+		// quota, or its record with it.
 		if r.auth != nil && ps.live != nil {
 			for t := range s.entries {
-				if le := ps.live[t]; le == nil || !le.metered {
+				if le := ps.live[t]; le == nil || !le.bought {
 					continue
 				}
-				if r.auth.Admit(principal, []byte(s.signer), t, nil).Refused() {
+				if _, gone := drop[t]; gone {
+					continue
+				}
+				if r.auth.Admit(principal, []byte(s.signer), t, nil).Refused() && !r.unbuy(principal, t) {
 					r.remove(s, t)
 					r.stats.Reevaluated++
 					r.counters[principal].dropped++
@@ -1367,6 +1440,7 @@ func (r *Receiver) PrincipalStats() []PrincipalStats {
 		if ps := r.principals[p]; ps != nil {
 			st.Live = len(ps.live)
 			st.Metered = ps.metered
+			st.Bought = ps.bought
 		}
 		out = append(out, st)
 	}
