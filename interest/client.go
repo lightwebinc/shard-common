@@ -472,6 +472,15 @@ func (c *Client) poke(u *upstream, now int64) {
 		if u.phase == phaseSync {
 			u.lastPoke = now
 			u.askScope = true
+			// The upstream may have dropped what this replay already said
+			// (a key change drops a principal), and a held replay sends no
+			// digest to find that out. Say every wanted topic again: an
+			// announce only adds, so the hold still keeps the sweep back.
+			for id, t := range u.topics {
+				if t.want {
+					c.bump(u, id, t, true)
+				}
+			}
 		}
 		return
 	}

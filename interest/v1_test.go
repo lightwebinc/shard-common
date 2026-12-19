@@ -506,3 +506,43 @@ func TestPokeLeavesABusyPause(t *testing.T) {
 		t.Fatal("a poke did not end a refusal pause")
 	}
 }
+
+// The hop's keys change under a relay still in its first replay, its sweep
+// held as after a restart: a wrong key, then the right one again. Each
+// change drops the principal and pokes, as an edge does. The relay is held
+// again within a second of the right key, not at the end of its hold.
+func TestRotationDuringTheSweepHold(t *testing.T) {
+	auth := &toyAuth{allowed: map[string]bool{"k1": true}}
+	n := newSim(t, 7)
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: auth})
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: toySign("k1"), SweepHold: 100 * time.Second})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	c.Add(topic("held"))
+	n.kick()
+	n.run(time.Second)
+	if !r.IsLive("p", topic("held")) {
+		t.Fatal("not live at the start")
+	}
+	set := func(k string) {
+		auth.mu.Lock()
+		auth.allowed = map[string]bool{k: true}
+		auth.mu.Unlock()
+		r.DropPrincipal("p")
+		c.Poke(rcvAddr, n.now)
+		n.kick()
+	}
+	set("k2")
+	n.run(10 * time.Second)
+	if r.IsLive("p", topic("held")) {
+		t.Fatal("held under a removed key")
+	}
+	set("k1")
+	start := n.now
+	for !r.IsLive("p", topic("held")) && n.now.Sub(start) < 30*time.Second {
+		n.run(100 * time.Millisecond)
+	}
+	if d := n.now.Sub(start); d > time.Second {
+		t.Fatalf("held again %v after the right key: %+v", d, c.Upstreams()[0])
+	}
+}

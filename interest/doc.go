@@ -61,7 +61,9 @@
 //     authenticated, so a sender acts on one at most once a second, and all
 //     it causes is datagrams to that receiver. A sender that had stopped
 //     hearing from the receiver starts its timeouts over and says everything
-//     again at once: a standby edge that takes a consumer over pokes it.
+//     again at once: a standby edge that takes a consumer over pokes it. A
+//     sender in the middle of a replay says its whole set again, since the
+//     receiver may have dropped what the replay already said.
 //
 // A sender accepts answers only from the address it sends to. On Linux,
 // [ServeReceiver] therefore answers from the address each datagram was sent
