@@ -27,7 +27,9 @@
 // signature covers the header, so the token and sequence number with it: a
 // signed message is good at one hop, from one address, once. A relay never
 // forwards a credential; it signs for itself upward. The cryptography, the
-// keys a hop accepts and what a proof must show are the authorizer's.
+// keys a hop accepts and what a proof must show are the authorizer's. A
+// [Client] refused with [ResultSignature] asks again once a minute, or at
+// once when the hop pokes it (a hop whose keys changed pokes its senders).
 //
 // # Roles
 //

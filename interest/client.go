@@ -451,6 +451,15 @@ func (c *Client) poke(u *upstream, now int64) {
 	if now-u.lastPoke < int64(pokeInterval) {
 		return
 	}
+	if u.pausedUntil > now {
+		// The upstream asks to hear from this sender now, so the pause its
+		// last answer set ends: a refused key the hop has since been given,
+		// or a version it has since learned, is tried at once and not at the
+		// end of the pause. Acted on at most once a pokeInterval, like any
+		// poke.
+		u.pausedUntil = now
+		u.lastPoke = now
+	}
 	if u.phase != phaseSynced && u.reachable {
 		// Contact or a replay is under way and being answered. A replay
 		// whose sweep is held (a relay's restart hold) sends no digest for
