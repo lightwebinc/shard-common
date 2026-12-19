@@ -159,6 +159,7 @@ type upTopic struct {
 	ext       []byte
 	ver       uint32 // bumped whenever the topic must be said (again)
 	ackVer    uint32 // the version the upstream has answered
+	extVer    uint32 // the version from which want and ext are as they are now
 	sentVer   uint32 // the version last put on the wire
 	sentSeq   uint64 // the datagram carrying it, while unanswered
 	heldSeq   uint64 // the datagram that last settled held and status
@@ -761,6 +762,7 @@ func (c *Client) setTarget(u *upstream, id TopicID, present bool, ext []byte) {
 			t.ext = ext
 			t.status = StatusPending
 			c.bump(u, id, t, false)
+			t.extVer = t.ver
 		}
 		return
 	}
@@ -1171,7 +1173,10 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 			t.unsure = false
 			if b.adds[i] {
 				c.setHeld(u, id, t, st.Held())
-				if t.want {
+				// An answer to a datagram built before the extension last
+				// changed judged the old one (a proof since attached, say):
+				// it says nothing about the topic as it is now.
+				if t.want && int32(b.vers[i]-t.extVer) >= 0 {
 					t.status = st
 				}
 			} else {
