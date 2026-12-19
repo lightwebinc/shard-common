@@ -25,7 +25,8 @@ type toyAuth struct {
 	allowed map[string]bool // keys accepted; nil accepts any signed key
 	open    bool            // unsigned messages are accepted too
 	admit   map[TopicID]Status
-	proofs  [][]byte // proof values seen by Admit
+	proved  map[TopicID]Status // the answer when a proof is presented, if listed
+	proofs  [][]byte           // proof values seen by Admit
 	objects [][]byte
 	objSt   Status
 	terms   []byte
@@ -54,6 +55,9 @@ func (a *toyAuth) Admit(_ string, _ []byte, t TopicID, proof []byte) Status {
 	defer a.mu.Unlock()
 	if proof != nil {
 		a.proofs = append(a.proofs, bytes.Clone(proof))
+		if st, ok := a.proved[t]; ok {
+			return st
+		}
 	}
 	return a.admit[t]
 }
@@ -885,5 +889,70 @@ func TestTermsReadAgainAfterAProofRefusal(t *testing.T) {
 	n.run(time.Second)
 	if got := string(c.Upstreams()[0].Terms); got != "terms-2" {
 		t.Fatalf("terms after a refusal %q", got)
+	}
+}
+
+// A proof attached while the announcement without it is still unanswered:
+// the answer to that announcement judged the topic without the proof, so it
+// is not reported. Only the answer to the topic as it is now counts.
+func TestAnswerToTheTopicBeforeItsProofIsNotReported(t *testing.T) {
+	auth := &toyAuth{
+		admit:  map[TopicID]Status{topic("x"): StatusProofRequired},
+		proved: map[TopicID]Status{topic("x"): StatusOK},
+	}
+	n := newSim(t, 7)
+	n.minDelay, n.maxDelay = 5*time.Millisecond, 6*time.Millisecond
+	var mu sync.Mutex
+	var seen []Status
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{listed: map[TopicID]bool{}, quota: 1}, Authorizer: auth})
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: toySign("k"),
+		OnStatus: func(id TopicID, st Status) {
+			mu.Lock()
+			defer mu.Unlock()
+			if id == topic("x") {
+				seen = append(seen, st)
+			}
+		}})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	c.Add(topic("a")) // fills the quota
+	n.kick()
+	n.run(time.Second)
+	// Stop the clock as soon as the receiver has answered the announcement
+	// naming x without a proof, while that answer is still on its way back.
+	var xSeq uint64
+	answered := false
+	n.tap = func(from, to netip.AddrPort, data []byte) {
+		if a, err := DecodeAnnounce(data); err == nil && to == rcvAddr {
+			for _, rec := range a.Records {
+				if rec.Topic == topic("x") {
+					xSeq = a.Seq
+				}
+			}
+		} else if k, err := DecodeAck(data); err == nil && to == cliAddr && xSeq != 0 && k.Seq == xSeq {
+			answered = true
+		}
+	}
+	c.Add(topic("x"))
+	n.kick()
+	for deadline := n.now.Add(time.Second); !answered && n.now.Before(deadline); {
+		n.step(n.now.Add(100 * time.Microsecond))
+	}
+	if !answered {
+		t.Fatal("the announcement was never answered")
+	}
+	n.tap = nil
+	c.Set(topic("x"), AppendProof(nil, ProofCarrier, []byte("stamp")))
+	n.kick()
+	n.run(time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, st := range seen {
+		if st == StatusProofRequired {
+			t.Fatalf("the answer to the topic before its proof was reported: %v", seen)
+		}
+	}
+	if len(seen) == 0 || seen[len(seen)-1] != StatusOK {
+		t.Fatalf("statuses %v, want OK last", seen)
 	}
 }
