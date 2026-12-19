@@ -203,6 +203,10 @@ type upstream struct {
 	timeouts    int
 	reachable   bool
 	pausedUntil int64
+	// pauseConfig marks a pause set by a refusal of configuration (a key,
+	// a version), which a poke ends; a Busy pause is the hop's back-pressure
+	// and stands.
+	pauseConfig bool
 	stats       UpstreamStats
 }
 
@@ -451,12 +455,12 @@ func (c *Client) poke(u *upstream, now int64) {
 	if now-u.lastPoke < int64(pokeInterval) {
 		return
 	}
-	if u.pausedUntil > now {
-		// The upstream asks to hear from this sender now, so the pause its
-		// last answer set ends: a refused key the hop has since been given,
-		// or a version it has since learned, is tried at once and not at the
-		// end of the pause. Acted on at most once a pokeInterval, like any
-		// poke.
+	if u.pausedUntil > now && u.pauseConfig {
+		// The upstream asks to hear from this sender now, so a pause its
+		// refusal of a key or a version set ends: a key the hop has since
+		// been given, or a version it has since learned, is tried at once and
+		// not at the end of the pause. Acted on at most once a pokeInterval,
+		// like any poke. A Busy pause is not ended: a poke is unauthenticated.
 		u.pausedUntil = now
 		u.lastPoke = now
 	}
@@ -895,7 +899,7 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 		// The upstream speaks another version. Nothing can be said to it;
 		// keep asking slowly in case it is replaced.
 		c.requeue(u, b)
-		u.pausedUntil = now + int64(maxSyncBackoff)
+		u.pausedUntil, u.pauseConfig = now+int64(maxSyncBackoff), true
 		return
 	case ResultToken:
 		// The upstream holds nothing it trusts for us: first contact, a
@@ -952,14 +956,14 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 	case ResultBusy, ResultHopLimit:
 		u.stats.Busy++
 		c.requeue(u, b)
-		u.pausedUntil = now + int64(c.cfg.RTOMax)
+		u.pausedUntil, u.pauseConfig = now+int64(c.cfg.RTOMax), false
 		return
 	case ResultSignature:
 		// The upstream does not accept this client's key, or its signature.
 		// That is configuration, not loss: keep asking slowly.
 		u.stats.Signature++
 		c.requeue(u, b)
-		u.pausedUntil = now + int64(maxSyncBackoff)
+		u.pausedUntil, u.pauseConfig = now+int64(maxSyncBackoff), true
 		return
 	}
 
