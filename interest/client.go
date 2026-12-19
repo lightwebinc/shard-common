@@ -86,6 +86,13 @@ type ClientConfig struct {
 	// OnScope is called when what the upstreams deliver changes, under the
 	// same rules as OnStatus. See [Client.Scope].
 	OnScope func()
+	// Sign, when set, signs every ANNOUNCE and DIGEST, and the client then
+	// speaks wire version 1. It is given every byte the signature covers and
+	// returns the signature's value, at most [MaxSignature] bytes; the
+	// signed bytes hold the upstream's token, so a signature is good at one
+	// hop, from one address, once. Without it the client speaks version 0,
+	// which a version 1 hop that asks for no signature still serves.
+	Sign func(signed []byte) ([]byte, error)
 }
 
 // UpstreamInfo describes one upstream, for inspection.
@@ -102,7 +109,10 @@ type UpstreamInfo struct {
 	InFlight  int
 	Scope     *Scope
 	Lifetimes Lifetimes
-	Stats     UpstreamStats
+	// Terms is the upstream's [ExtTerms] value, as last answered when asked
+	// for; nil when it sent none.
+	Terms []byte
+	Stats UpstreamStats
 }
 
 // UpstreamStats counts what a client has exchanged with one upstream.
@@ -118,6 +128,8 @@ type UpstreamStats struct {
 	Busy       uint64
 	Pokes      uint64
 	Ignored    uint64 // datagrams from the upstream that matched nothing
+	Signature  uint64 // messages refused for their signature
+	SignErrors uint64 // messages not sent because signing failed
 }
 
 const (
@@ -146,6 +158,7 @@ type batch struct {
 	sentAt int64
 	digest bool
 	asked  bool // the digest asked for the scope
+	terms  bool // the message asked for the terms
 	probe  bool // a digest sent only to ask for the scope; its result is not acted on
 	since  uint64
 	topics []TopicID
@@ -165,6 +178,8 @@ type upstream struct {
 	probing  bool // a scope probe is in flight
 	scoped   bool // an answer has said what the scope generation is
 	holding  bool // settled except for a sweep that is being held back
+	askTerms bool // the terms are to be asked for
+	terms    []byte
 
 	topics     map[TopicID]*upTopic
 	queue      []TopicID // to say now
@@ -406,7 +421,7 @@ func (c *Client) Upstreams() []UpstreamInfo {
 		out[i] = UpstreamInfo{
 			Addr: u.addr, Synced: u.phase == phaseSynced && !u.needSync, Holding: u.holding, Reachable: u.reachable,
 			Held: int(u.heldCount), Tracked: len(u.topics), InFlight: len(u.inflight),
-			Scope: u.scope, Lifetimes: u.life, Stats: u.stats,
+			Scope: u.scope, Lifetimes: u.life, Terms: u.terms, Stats: u.stats,
 		}
 	}
 	return out
@@ -502,15 +517,54 @@ func (c *Client) Farewell() []Datagram {
 		}
 		seq := c.takeSeq(u)
 		m := Digest{
-			Header: Header{Version: Version, Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: seq},
+			Header: Header{Version: c.version(), Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: seq},
 			Since:  seq,
 		}
 		data, _ := m.Append(nil)
-		out = append(out, Datagram{Addr: u.addr, Data: data})
+		if data = c.seal(u, &batch{}, data); data != nil {
+			out = append(out, Datagram{Addr: u.addr, Data: data})
+		}
 		u.token = 0
 		u.inflight = make(map[uint64]*batch)
 	}
 	return out
+}
+
+// version is the wire version the client speaks.
+func (c *Client) version() byte {
+	if c.cfg.Sign != nil {
+		return Version
+	}
+	return Version0
+}
+
+// limit is the most a message may hold before its signature.
+func (c *Client) limit() int {
+	if c.cfg.Sign != nil {
+		return MaxDatagram - SignatureRoom
+	}
+	return MaxDatagram
+}
+
+// seal signs an encoded message, and asks for the terms on it when they
+// are due. It returns nil for a message that cannot be signed, which is
+// then not sent: it times out like a lost one and is said again. Sending it
+// unsigned instead would make a hop that also takes unsigned messages see a
+// new identity and drop what it holds for this sender.
+func (c *Client) seal(u *upstream, b *batch, data []byte) []byte {
+	if c.cfg.Sign == nil {
+		return data
+	}
+	if u.askTerms {
+		data[7] |= FlagTermsWanted
+		b.terms = true
+	}
+	sig, err := c.cfg.Sign(data)
+	if err != nil || len(sig) == 0 || len(sig) > MaxSignature {
+		u.stats.SignErrors++
+		return nil
+	}
+	return AppendSignature(data, sig)
 }
 
 // takeSeq allocates the next sequence number for an upstream.
@@ -593,17 +647,17 @@ func statusRank(s Status) int {
 	switch s {
 	case StatusOK:
 		return 0
-	case StatusAddressNotHonored:
+	case StatusAddressNotHonored, StatusProofEnding:
 		return 1
 	case StatusPending:
 		return 2
-	case StatusRateLimited:
+	case StatusRateLimited, StatusProofUnknown:
 		return 3
 	case StatusUpstreamRefused:
 		return 4
 	case StatusOverCap:
 		return 5
-	case StatusOutsideBound:
+	case StatusOutsideBound, StatusProofRequired, StatusProofRefused:
 		return 6
 	case StatusBadAddress:
 		return 7
@@ -839,6 +893,7 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 		// restart on its side, or a change of our address. Replay.
 		u.stats.Tokens++
 		u.token = a.Token
+		u.askTerms = true
 		u.probing = false
 		u.scoped = false
 		c.requeue(u, b)
@@ -854,6 +909,15 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 		u.life = Lifetimes{a.LifetimeMin, a.LifetimeDefault, a.LifetimeMax}
 	}
 	c.learnScope(u, a, b)
+	if b.terms {
+		u.askTerms = false
+		u.terms = nil
+		if tlvs, err := ParseTLVs(a.Ext); err == nil {
+			if v, ok := FindTLV(tlvs, ExtTerms); ok {
+				u.terms = bytes.Clone(v)
+			}
+		}
+	}
 	if b.probe {
 		// Sent only to learn the scope, which is done.
 		u.probing = false
@@ -880,6 +944,13 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 		u.stats.Busy++
 		c.requeue(u, b)
 		u.pausedUntil = now + int64(c.cfg.RTOMax)
+		return
+	case ResultSignature:
+		// The upstream does not accept this client's key, or its signature.
+		// That is configuration, not loss: keep asking slowly.
+		u.stats.Signature++
+		c.requeue(u, b)
+		u.pausedUntil = now + int64(maxSyncBackoff)
 		return
 	}
 
@@ -1289,7 +1360,7 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 			}
 			rec.Ext = t.ext
 		}
-		if size+rec.size() > MaxDatagram {
+		if size+rec.size() > c.limit() {
 			if len(m.Records) > 0 {
 				break
 			}
@@ -1318,7 +1389,7 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 	}
 	b.seq = c.takeSeq(u)
 	b.sentAt = now
-	m.Header = Header{Version: Version, Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq}
+	m.Header = Header{Version: c.version(), Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq}
 	if u.phase == phaseSync {
 		m.Flags |= FlagSync
 	}
@@ -1332,6 +1403,7 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 		// Sized above; cannot happen.
 		return false, wait
 	}
+	data = c.seal(u, b, data)
 	for _, id := range b.topics {
 		t := u.topics[id]
 		t.sentVer = t.ver
@@ -1339,7 +1411,9 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 	}
 	u.inflight[b.seq] = b
 	u.stats.Announces++
-	*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
 	return true, wait
 }
 
@@ -1348,19 +1422,22 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 func (c *Client) sendProbe(u *upstream, now int64, out *[]Datagram) {
 	b := &batch{seq: c.takeSeq(u), sentAt: now, digest: true, asked: true, probe: true}
 	m := Digest{
-		Header: Header{Version: Version, Flags: FlagScopeWanted | FlagProbe, Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq},
+		Header: Header{Version: c.version(), Flags: FlagScopeWanted | FlagProbe, Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq},
 	}
 	data, _ := m.Append(nil)
+	data = c.seal(u, b, data)
 	u.inflight[b.seq] = b
 	u.probing = true
 	u.stats.Digests++
-	*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
 }
 
 func (c *Client) sendDigest(u *upstream, now int64, since uint64, count uint32, digest SetDigest, out *[]Datagram) {
 	b := &batch{seq: c.takeSeq(u), sentAt: now, digest: true, since: since}
 	m := Digest{
-		Header:    Header{Version: Version, Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq},
+		Header:    Header{Version: c.version(), Hops: c.hops, SenderID: c.cfg.SenderID, Token: u.token, Seq: b.seq},
 		Since:     since,
 		SetCount:  count,
 		SetDigest: digest,
@@ -1371,7 +1448,10 @@ func (c *Client) sendDigest(u *upstream, now int64, since uint64, count uint32, 
 		b.asked = true
 	}
 	data, _ := m.Append(nil)
+	data = c.seal(u, b, data)
 	u.inflight[b.seq] = b
 	u.stats.Digests++
-	*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	if data != nil {
+		*out = append(*out, Datagram{Addr: u.addr, Data: data})
+	}
 }

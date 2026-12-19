@@ -106,12 +106,24 @@ type Deliverer interface {
 type ReceiverConfig struct {
 	// Policy is required.
 	Policy Policy
+	// Authorizer, when set, checks every message's signature and the proof
+	// of every topic its bound counts against the quota. Without one the
+	// receiver serves every sender the policy identifies.
+	Authorizer Authorizer
+	// MaxProofObject caps the proof objects a sender may hand over. It
+	// defaults to [DefaultMaxProofObject].
+	MaxProofObject int
+	// MaxProofBytes caps the bytes held in proof objects not yet whole,
+	// over all senders. It defaults to [DefaultMaxProofBytes].
+	MaxProofBytes int
 	// Lifetimes default to [DefaultLifetimes].
 	Lifetimes Lifetimes
 	// Secret keys the tokens. A receiver with a new secret holds nothing
 	// its senders trust, which is what makes a restart visible to them, so
 	// it is random unless set. Set it only to share one identity between
-	// processes that share state.
+	// processes that share state, including the last sequence number of each
+	// sender: a restart that keeps the secret but loses that state accepts a
+	// captured datagram again until its token's epoch passes.
 	Secret []byte
 	// MaxHops defaults to [DefaultMaxHops].
 	MaxHops uint8
@@ -151,6 +163,9 @@ type ReceiverStats struct {
 	Unidentified  uint64 // from a source the policy does not know
 	TokensIssued  uint64 // answered with a token instead of applied
 	WrongVersion  uint64
+	BadSignatures uint64 // refused with ResultSignature
+	ProofPieces   uint64 // PROOF messages applied
+	ProofObjects  uint64 // whole proof objects handed to the authorizer
 	Stale         uint64
 	HopLimited    uint64
 	Busy          uint64
@@ -187,6 +202,12 @@ type entry struct {
 type session struct {
 	key       senderKey
 	principal string
+	signer    string // the key that signs for the sender; "" when unsigned
+	ver       byte   // the wire version the sender speaks
+	proof     *assembly
+	lastProof [32]byte // the hash of the last object finished, and its outcome
+	lastSt    Status
+	hasLast   bool
 	addr      netip.AddrPort
 	lastSeq   uint64
 	seen      bool // lastSeq holds a sequence number
@@ -200,6 +221,27 @@ type session struct {
 	tokens    float64
 	tokensAt  int64
 	poke      bool
+}
+
+// assembly is a proof object being received in pieces.
+type assembly struct {
+	kind byte
+	hash [32]byte
+	buf  []byte
+	have []uint64 // one bit per byte received
+	got  int
+}
+
+// put stores a piece and reports whether the object is whole.
+func (a *assembly) put(off int, piece []byte) bool {
+	copy(a.buf[off:], piece)
+	for i := off; i < off+len(piece); i++ {
+		if a.have[i/64]&(1<<(i%64)) == 0 {
+			a.have[i/64] |= 1 << (i % 64)
+			a.got++
+		}
+	}
+	return a.got == len(a.buf)
 }
 
 type liveEntry struct {
@@ -260,9 +302,18 @@ type Datagram struct {
 // It does no I/O and reads no clock. It is safe for concurrent use.
 type Receiver struct {
 	cfg       ReceiverConfig
+	auth      Authorizer
 	noter     Noter
 	deliverer Deliverer
 	secret    []byte
+	period    int64 // nanoseconds in a token epoch
+
+	tokMu    sync.Mutex
+	anchor   int64
+	anchored bool
+	epoch    uint64
+
+	proofBytes int // held in unfinished proof objects, under mu
 
 	mu         sync.Mutex
 	sessions   map[senderKey]*session
@@ -293,11 +344,19 @@ func NewReceiver(cfg ReceiverConfig) *Receiver {
 	if cfg.SenderIdle <= 0 {
 		cfg.SenderIdle = time.Duration(cfg.Lifetimes.Max) * time.Second
 	}
+	if cfg.MaxProofObject <= 0 {
+		cfg.MaxProofObject = DefaultMaxProofObject
+	}
+	if cfg.MaxProofBytes <= 0 {
+		cfg.MaxProofBytes = DefaultMaxProofBytes
+	}
 	if cfg.ChangeRate > 0 && cfg.ChangeBurst <= 0 {
 		cfg.ChangeBurst = int(cfg.ChangeRate) + 1
 	}
 	r := &Receiver{
 		cfg:        cfg,
+		auth:       cfg.Authorizer,
+		period:     max(int64(cfg.SenderIdle/2), int64(time.Second)),
 		secret:     cfg.Secret,
 		sessions:   make(map[senderKey]*session),
 		senders:    make(map[string]int),
@@ -317,15 +376,46 @@ func NewReceiver(cfg ReceiverConfig) *Receiver {
 	return r
 }
 
-// token is what this receiver issues to a sender at a source address: a
-// keyed hash of both, so it needs no state, cannot be guessed by a party
-// that cannot receive at the address, and changes with the secret.
+// token is what this receiver issues to a sender at a source address now:
+// a keyed hash of both and the current epoch, so it needs no state, cannot
+// be guessed by a party that cannot receive at the address, and changes
+// with the secret and with time.
+//
+// The epoch is half of SenderIdle, counted from the first time the receiver
+// is driven, and a token of the previous epoch is still accepted. A sender
+// that is heard from adopts the new token from its next answer; a sender
+// whose session was forgotten (idle for SenderIdle) holds a token at least
+// two epochs old, which is refused. So a captured datagram, signed or not,
+// cannot be replayed once the sequence number that guarded it is gone.
 func (r *Receiver) token(src netip.AddrPort, senderID uint64) uint64 {
-	var m [26]byte
+	r.tokMu.Lock()
+	e := r.epoch
+	r.tokMu.Unlock()
+	return r.tokenAt(src, senderID, e)
+}
+
+// advance moves the epoch to the one now falls in and returns it.
+func (r *Receiver) advance(now int64) uint64 {
+	r.tokMu.Lock()
+	defer r.tokMu.Unlock()
+	if !r.anchored {
+		r.anchor, r.anchored = now, true
+	}
+	if now > r.anchor {
+		if e := uint64((now - r.anchor) / r.period); e > r.epoch {
+			r.epoch = e
+		}
+	}
+	return r.epoch
+}
+
+func (r *Receiver) tokenAt(src netip.AddrPort, senderID, epoch uint64) uint64 {
+	var m [34]byte
 	a := src.Addr().As16()
 	copy(m[0:16], a[:])
 	binary.BigEndian.PutUint16(m[16:18], src.Port())
 	binary.BigEndian.PutUint64(m[18:26], senderID)
+	binary.BigEndian.PutUint64(m[26:34], epoch)
 	mac := hmac.New(sha256.New, r.secret)
 	mac.Write(m[:])
 	t := binary.BigEndian.Uint64(mac.Sum(nil)[:8])
@@ -346,7 +436,7 @@ func (r *Receiver) Handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte {
 	src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
 	h, err := DecodeHeader(pkt)
-	if err != nil || h.SenderID == 0 || (h.Type != MsgAnnounce && h.Type != MsgDigest) {
+	if err != nil || h.SenderID == 0 || (h.Type != MsgAnnounce && h.Type != MsgDigest && h.Type != MsgProof) {
 		r.count(func(s *ReceiverStats) { s.Datagrams++; s.Malformed++ })
 		return nil
 	}
@@ -355,16 +445,17 @@ func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 		r.count(func(s *ReceiverStats) { s.Datagrams++; s.Unidentified++ })
 		return nil
 	}
-	if h.Version != Version {
+	if h.Version > Version || (h.Type == MsgProof && h.Version < 1) {
 		r.count(func(s *ReceiverStats) { s.Datagrams++; s.WrongVersion++ })
 		a := Ack{Header: Header{Version: Version, Result: ResultVersion, SenderID: h.SenderID, Seq: h.Seq}}
 		b, _ := a.Append(nil)
 		return b
 	}
-	tok := r.token(src, h.SenderID)
-	if h.Token != tok {
+	epoch := r.advance(now.UnixNano())
+	tok := r.tokenAt(src, h.SenderID, epoch)
+	if h.Token != tok && (epoch == 0 || h.Token != r.tokenAt(src, h.SenderID, epoch-1)) {
 		r.count(func(s *ReceiverStats) { s.Datagrams++; s.TokensIssued++ })
-		a := Ack{Header: Header{Version: Version, Result: ResultToken, SenderID: h.SenderID, Token: tok, Seq: h.Seq}}
+		a := Ack{Header: Header{Version: h.Version, Result: ResultToken, SenderID: h.SenderID, Token: tok, Seq: h.Seq}}
 		b, _ := a.Append(nil)
 		return b
 	}
@@ -373,74 +464,86 @@ func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 	// changes nothing and consumes no sequence number.
 	var ann *Announce
 	var dig *Digest
-	if h.Type == MsgAnnounce {
-		ann, err = DecodeAnnounce(pkt)
-	} else {
-		dig, err = DecodeDigest(pkt)
+	var prf *Proof
+	var ext []byte
+	switch h.Type {
+	case MsgAnnounce:
+		if ann, err = DecodeAnnounce(pkt); err == nil {
+			ext = ann.Ext
+		}
+	case MsgDigest:
+		if dig, err = DecodeDigest(pkt); err == nil {
+			ext = dig.Ext
+		}
+	default:
+		if prf, err = DecodeProof(pkt); err == nil {
+			ext = prf.Ext
+		}
 	}
 	if err != nil {
 		r.count(func(s *ReceiverStats) { s.Datagrams++; s.Malformed++ })
 		return nil
 	}
+	signed, sig := pkt, []byte(nil)
+	if h.Version >= 1 {
+		// An area that does not parse, or a signature that is not last,
+		// leaves the message unsigned: the records under that area are then
+		// refused as an unknown critical extension would refuse them.
+		if sd, sg, rest, err := SplitSignature(pkt, ext); err == nil {
+			signed, sig, ext = sd, sg, rest
+		}
+	}
+	if ann != nil {
+		ann.Ext = ext
+	}
+	var key []byte
+	if r.auth != nil {
+		// A datagram already superseded is answered before its signature is
+		// checked, so replaying old ones costs the hop no verification.
+		r.mu.Lock()
+		if s := r.sessions[senderKey{src.Addr(), h.SenderID}]; s != nil && s.principal == principal && s.seen && !SeqNewer(h.Seq, s.lastSeq) {
+			r.stats.Datagrams++
+			r.stats.Stale++
+			b := r.ack(&h, tok, ResultStale, s, principal, nil, false)
+			r.mu.Unlock()
+			return b
+		}
+		r.mu.Unlock()
+		var ok bool
+		if key, ok = r.auth.Verify(principal, src, signed, sig); !ok {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.stats.Datagrams++
+			r.stats.BadSignatures++
+			return r.ack(&h, tok, ResultSignature, nil, principal, nil, false)
+		}
+	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.stats.Datagrams++
 	nowNS := now.UnixNano()
-
-	s := r.sessions[senderKey{src.Addr(), h.SenderID}]
-	if s != nil && s.principal != principal {
-		// The address now belongs to another principal. What it held was
-		// held for the old one.
-		r.dropSession(s)
-		s = nil
+	s, answer := r.open(src, &h, tok, principal, string(key), nowNS)
+	if s == nil || answer != nil {
+		r.mu.Unlock()
+		return answer
 	}
-	if s == nil {
-		if (r.cfg.MaxSenders > 0 && len(r.sessions) >= r.cfg.MaxSenders) ||
-			(r.cfg.MaxSendersPerPrincipal > 0 && r.senders[principal] >= r.cfg.MaxSendersPerPrincipal) {
-			r.stats.Busy++
-			return r.ack(&h, tok, ResultBusy, nil, principal, nil, false)
-		}
-		s = &session{
-			key:       senderKey{src.Addr(), h.SenderID},
-			principal: principal,
-			entries:   make(map[TopicID]entry),
-			tokens:    float64(r.cfg.ChangeBurst),
-			tokensAt:  nowNS,
-			nextScan:  1<<63 - 1,
-		}
-		r.sessions[s.key] = s
-		r.senders[principal]++
-		if r.counters[principal] == nil {
-			r.counters[principal] = &principalCounters{refused: make(map[Status]uint64)}
-		}
+	if prf != nil {
+		return r.piece(s, &h, tok, prf) // unlocks
 	}
-	s.addr = src
-	s.heard = nowNS
-
-	if h.Hops > r.cfg.MaxHops {
-		r.stats.HopLimited++
-		return r.ack(&h, tok, ResultHopLimit, s, principal, nil, false)
-	}
-	if s.seen && !SeqNewer(h.Seq, s.lastSeq) {
-		r.stats.Stale++
-		return r.ack(&h, tok, ResultStale, s, principal, nil, false)
-	}
-	s.lastSeq = h.Seq
-	s.seen = true
-	s.hops = h.Hops
+	defer r.mu.Unlock()
 
 	if ann != nil {
 		r.stats.Announces++
 		var statuses []RecordStatus
 		// What follows the records applies to every record.
 		var delivery *Delivery
+		var proof []byte
 		refuse := StatusOK
 		if len(ann.Ext) > 0 {
-			delivery, refuse = readExt(ann.Ext)
+			delivery, proof, refuse = readExt(ann.Ext, h.Version)
 		}
 		for i := range ann.Records {
-			st := r.apply(s, &ann.Records[i], h.Seq, nowNS, delivery, refuse)
+			st := r.apply(s, &ann.Records[i], h.Seq, h.Version, nowNS, delivery, proof, refuse)
 			if st != StatusOK {
 				statuses = append(statuses, RecordStatus{Index: uint16(i), Status: st})
 				if st.Refused() {
@@ -496,10 +599,154 @@ func (r *Receiver) handle(src netip.AddrPort, pkt []byte, now time.Time) []byte 
 	return r.ack(&h, tok, res, s, principal, nil, true)
 }
 
+// open finds or makes the session a message is for, and checks what every
+// message must pass before it is applied: the sender caps, the hop limit
+// and the sequence number. It returns the session, and the answer to send
+// instead of applying the message, if any. The lock is held.
+func (r *Receiver) open(src netip.AddrPort, h *Header, tok uint64, principal, signer string, nowNS int64) (*session, []byte) {
+	s := r.sessions[senderKey{src.Addr(), h.SenderID}]
+	if s != nil && s.principal == principal && s.seen && !SeqNewer(h.Seq, s.lastSeq) {
+		// Old, whoever signed it: an old datagram of another key must not
+		// end the session of the current one.
+		r.stats.Stale++
+		return s, r.ack(h, tok, ResultStale, s, principal, nil, false)
+	}
+	if s != nil && (s.principal != principal || s.signer != signer) {
+		// The address now belongs to another principal, or the sender now
+		// signs with another key. What it held was held for the old one.
+		r.dropSession(s)
+		s = nil
+	}
+	if s == nil {
+		if (r.cfg.MaxSenders > 0 && len(r.sessions) >= r.cfg.MaxSenders) ||
+			(r.cfg.MaxSendersPerPrincipal > 0 && r.senders[principal] >= r.cfg.MaxSendersPerPrincipal) {
+			r.stats.Busy++
+			return nil, r.ack(h, tok, ResultBusy, nil, principal, nil, false)
+		}
+		s = &session{
+			key:       senderKey{src.Addr(), h.SenderID},
+			principal: principal,
+			signer:    signer,
+			entries:   make(map[TopicID]entry),
+			tokens:    float64(r.cfg.ChangeBurst),
+			tokensAt:  nowNS,
+			nextScan:  1<<63 - 1,
+		}
+		r.sessions[s.key] = s
+		r.senders[principal]++
+		if r.counters[principal] == nil {
+			r.counters[principal] = &principalCounters{refused: make(map[Status]uint64)}
+		}
+	}
+	s.addr = src
+	s.heard = nowNS
+	s.ver = h.Version
+
+	if h.Hops > r.cfg.MaxHops {
+		r.stats.HopLimited++
+		return s, r.ack(h, tok, ResultHopLimit, s, principal, nil, false)
+	}
+	s.lastSeq = h.Seq
+	s.seen = true
+	s.hops = h.Hops
+	return s, nil
+}
+
+// piece applies one PROOF message. It is called with the lock held and
+// returns with it released: a whole object goes to the authorizer without
+// the lock, since checking it may ask a header service.
+func (r *Receiver) piece(s *session, h *Header, tok uint64, m *Proof) []byte {
+	principal := s.principal
+	refuse := func(st Status) []byte {
+		r.stats.Refused[st]++
+		r.counters[principal].refused[st]++
+		b := r.ack(h, tok, ResultOK, s, principal, []RecordStatus{{Status: st}}, false)
+		r.mu.Unlock()
+		return b
+	}
+	if r.auth == nil {
+		return refuse(StatusUnsupported)
+	}
+	if int(m.Total) > r.cfg.MaxProofObject || m.Total == 0 {
+		return refuse(StatusProofRefused)
+	}
+	r.stats.ProofPieces++
+	a := s.proof
+	if a == nil && s.hasLast && s.lastProof == m.Hash {
+		// A piece of the object just finished, sent again because its answer
+		// was lost: answer as before.
+		var st []RecordStatus
+		if s.lastSt != StatusOK {
+			st = []RecordStatus{{Status: s.lastSt}}
+		}
+		b := r.ack(h, tok, ResultOK, s, principal, st, false)
+		r.mu.Unlock()
+		return b
+	}
+	if a == nil || a.kind != m.Kind || a.hash != m.Hash || len(a.buf) != int(m.Total) {
+		// A new object replaces one that was never finished.
+		r.dropAssembly(s)
+		if r.proofBytes+int(m.Total) > r.cfg.MaxProofBytes {
+			r.stats.Busy++
+			b := r.ack(h, tok, ResultBusy, s, principal, nil, false)
+			r.mu.Unlock()
+			return b
+		}
+		a = &assembly{kind: m.Kind, hash: m.Hash, buf: make([]byte, m.Total), have: make([]uint64, (m.Total+63)/64)}
+		s.proof = a
+		r.proofBytes += len(a.buf)
+	}
+	if !a.put(int(m.Offset), m.Piece) {
+		b := r.ack(h, tok, ResultOK, s, principal, nil, false)
+		r.mu.Unlock()
+		return b
+	}
+	r.dropAssembly(s)
+	s.lastProof, s.hasLast = a.hash, true
+	if sha256.Sum256(a.buf) != a.hash {
+		s.lastSt = StatusProofRefused
+		return refuse(StatusProofRefused)
+	}
+	signer := s.signer
+	r.mu.Unlock()
+
+	st := r.auth.Object(principal, []byte(signer), a.kind, a.buf)
+
+	r.mu.Lock()
+	r.stats.ProofObjects++
+	if r.sessions[s.key] != s {
+		s = nil // forgotten meanwhile; answer without its state
+	} else if s.lastProof == a.hash {
+		s.lastSt = st
+	}
+	var statuses []RecordStatus
+	if st != StatusOK {
+		statuses = []RecordStatus{{Status: st}}
+		if st.Refused() {
+			r.stats.Refused[st]++
+			if c := r.counters[principal]; c != nil {
+				c.refused[st]++
+			}
+		}
+	}
+	b := r.ack(h, tok, ResultOK, s, principal, statuses, false)
+	r.mu.Unlock()
+	return b
+}
+
+// dropAssembly frees an unfinished proof object. The lock is held.
+func (r *Receiver) dropAssembly(s *session) {
+	if s.proof != nil {
+		r.proofBytes -= len(s.proof.buf)
+		s.proof = nil
+	}
+}
+
 // apply applies one record to a sender's set and returns its status.
-// delivery and refuse are what the extensions after the records say of
-// every record: the default delivery address, if any, and a refusal.
-func (r *Receiver) apply(s *session, rec *Record, seq uint64, now int64, delivery *Delivery, refuse Status) Status {
+// delivery, proof and refuse are what the extensions after the records say
+// of every record: the default delivery address and proof, if any, and a
+// refusal.
+func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int64, delivery *Delivery, proof []byte, refuse Status) Status {
 	_, held := s.entries[rec.Topic]
 	if rec.Lifetime == LifetimeWithdraw {
 		if held {
@@ -511,9 +758,13 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, now int64, deliver
 	}
 	if refuse == StatusOK && len(rec.Ext) > 0 {
 		var d *Delivery
-		d, refuse = readExt(rec.Ext)
+		var p []byte
+		d, p, refuse = readExt(rec.Ext, ver)
 		if d != nil {
 			delivery = d // the record's own address overrides the datagram's
+		}
+		if p != nil {
+			proof = p // and its own proof the datagram's
 		}
 	}
 	if refuse != StatusOK {
@@ -566,6 +817,24 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, now int64, deliver
 		s.tokens--
 	}
 
+	// A topic the quota counts is admitted by the authorizer, by the proof
+	// the record carries or one it already holds. A free topic needs none.
+	// Asked last, so a stamp is never spent on a record a cap or the rate
+	// refuses.
+	admitted := StatusOK
+	if metered && r.auth != nil {
+		admitted = r.auth.Admit(s.principal, []byte(s.signer), rec.Topic, proof)
+		if admitted.Refused() {
+			if held {
+				r.remove(s, rec.Topic)
+			}
+			return admitted
+		}
+		if admitted != StatusProofEnding {
+			admitted = StatusOK
+		}
+	}
+
 	life := r.cfg.Lifetimes.Grant(rec.Lifetime)
 	old := s.entries[rec.Topic].delivery
 	s.entries[rec.Topic] = entry{setAt: now, setSeq: seq, lifetime: life, delivery: keep}
@@ -602,6 +871,11 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, now int64, deliver
 			return n
 		}
 	}
+	if admitted == StatusProofEnding && (note == StatusOK || note == StatusAddressNotHonored) {
+		// Renewal outranks an address not honored: both are served, and a
+		// missed renewal ends the topic.
+		return admitted
+	}
 	return note
 }
 
@@ -610,24 +884,29 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, now int64, deliver
 // that does not parse, or that has a critical type this hop does not know,
 // is refused with [StatusUnsupported], and a delivery address that does not
 // parse with [StatusBadAddress].
-func readExt(ext []byte) (delivery *Delivery, refuse Status) {
+func readExt(ext []byte, ver byte) (delivery *Delivery, proof []byte, refuse Status) {
 	tlvs, err := ParseTLVs(ext)
 	if err != nil {
-		return nil, StatusUnsupported
+		return nil, nil, StatusUnsupported
 	}
 	for _, t := range tlvs {
 		switch {
 		case t.Type == ExtDelivery:
 			d, err := ParseDelivery(t.Value)
 			if err != nil {
-				return nil, StatusBadAddress
+				return nil, nil, StatusBadAddress
 			}
 			delivery = d
+		case t.Type == ExtProof && ver >= 1:
+			if len(t.Value) == 0 {
+				return nil, nil, StatusUnsupported
+			}
+			proof = t.Value
 		case t.Type&ExtCritical != 0:
-			return nil, StatusUnsupported
+			return nil, nil, StatusUnsupported
 		}
 	}
-	return delivery, StatusOK
+	return delivery, proof, StatusOK
 }
 
 // holdDelivery records that one more sender holds a topic at an address,
@@ -788,6 +1067,7 @@ func (r *Receiver) dropSession(s *session) {
 
 // forget stops tracking a sender that holds nothing.
 func (r *Receiver) forget(s *session) {
+	r.dropAssembly(s)
 	delete(r.sessions, s.key)
 	if n := r.senders[s.principal] - 1; n > 0 {
 		r.senders[s.principal] = n
@@ -800,7 +1080,7 @@ func (r *Receiver) forget(s *session) {
 // ack builds an ACK. s may be nil when no sender state exists.
 func (r *Receiver) ack(h *Header, tok uint64, res Result, s *session, principal string, statuses []RecordStatus, notices bool) []byte {
 	a := Ack{
-		Header:          Header{Version: Version, Result: res, SenderID: h.SenderID, Token: tok, Seq: h.Seq},
+		Header:          Header{Version: h.Version, Result: res, SenderID: h.SenderID, Token: tok, Seq: h.Seq},
 		LifetimeMin:     r.cfg.Lifetimes.Min,
 		LifetimeDefault: r.cfg.Lifetimes.Default,
 		LifetimeMax:     r.cfg.Lifetimes.Max,
@@ -816,6 +1096,12 @@ func (r *Receiver) ack(h *Header, tok uint64, res Result, s *session, principal 
 		a.ScopeGen = sc.Gen()
 		if v := sc.Value(); v != nil && h.Flags&FlagScopeWanted != 0 && TLVHeaderSize+len(v) <= room {
 			a.Ext = AppendTLV(a.Ext, ExtScope, v)
+			room -= TLVHeaderSize + len(v)
+		}
+	}
+	if r.auth != nil && h.Version >= 1 && h.Flags&FlagTermsWanted != 0 {
+		if v := r.auth.Terms(principal); v != nil && TLVHeaderSize+len(v) <= room {
+			a.Ext = AppendTLV(a.Ext, ExtTerms, v)
 			room -= TLVHeaderSize + len(v)
 		}
 	}
@@ -850,6 +1136,7 @@ func (r *Receiver) ack(h *Header, tok uint64, res Result, s *session, principal 
 // returns the RESYNC messages that are due. Call it about once a second.
 func (r *Receiver) Tick(now time.Time) []Datagram {
 	nowNS := now.UnixNano()
+	r.advance(nowNS)
 	var out []Datagram
 	r.mu.Lock()
 	for _, s := range r.sessions {
@@ -880,7 +1167,7 @@ func (r *Receiver) Tick(now time.Time) []Datagram {
 		}
 		if s.poke {
 			s.poke = false
-			m := Resync{Header: Header{Version: Version, SenderID: s.key.id}}
+			m := Resync{Header: Header{Version: s.ver, SenderID: s.key.id}}
 			b, _ := m.Append(nil)
 			out = append(out, Datagram{Addr: s.addr, Data: b})
 		}
@@ -977,6 +1264,21 @@ func (r *Receiver) Reevaluate(principal string, now time.Time) {
 					e.delivery = ""
 					s.entries[t] = e
 					r.dropDelivery(t, key)
+					lost = true
+				}
+			}
+		}
+		// The admissions the authorizer gave, asked again: one that no longer
+		// stands, such as a stamp past its period, takes its record with it.
+		if r.auth != nil && ps.live != nil {
+			for t := range s.entries {
+				if le := ps.live[t]; le == nil || !le.metered {
+					continue
+				}
+				if r.auth.Admit(principal, []byte(s.signer), t, nil).Refused() {
+					r.remove(s, t)
+					r.stats.Reevaluated++
+					r.counters[principal].dropped++
 					lost = true
 				}
 			}
