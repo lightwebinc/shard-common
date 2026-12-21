@@ -234,3 +234,15 @@ func TestEvidenceGone(t *testing.T) {
 		t.Fatalf("removed %+v", got)
 	}
 }
+
+// TestEvidenceCodePoint: evidence is 0x08. 0x07 is reserved by BRC-223
+// version 1 and never sent (it was version 0's signature).
+func TestEvidenceCodePoint(t *testing.T) {
+	if ExtEvidence != 0x08 || ExtEvidence&ExtCritical != 0 {
+		t.Fatalf("ExtEvidence = %#x", ExtEvidence)
+	}
+	b, err := AppendEvidence(nil, []Evidence{{Kind: EvidenceHost, Value: []byte{1}}})
+	if err != nil || b[0] != 0x08 {
+		t.Fatalf("% x, %v", b, err)
+	}
+}
