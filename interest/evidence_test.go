@@ -202,3 +202,35 @@ func FuzzParseEvidence(f *testing.F) {
 		}
 	})
 }
+
+// TestEvidenceGone: a sender's evidence is reported gone (nil entries)
+// when a record comes without it and when it drops the topic, once each.
+func TestEvidenceGone(t *testing.T) {
+	log := &evidenceLog{}
+	n := newSim(t, 7)
+	r := NewReceiver(ReceiverConfig{Policy: &testPolicy{}, Authorizer: &toyAuth{open: true}, OnEvidence: log.on})
+	c := NewClient(ClientConfig{SenderID: 77, Upstreams: []netip.AddrPort{rcvAddr}, Sign: toySign("k1")})
+	n.addReceiver(rcvAddr, r)
+	n.addClient(cliAddr, c)
+	a := topic("a")
+	step := func(f func()) []evidenceSeen {
+		before := len(log.all())
+		f()
+		n.kick()
+		n.run(time.Second)
+		return log.all()[before:]
+	}
+	if got := step(func() { c.Set(a, evidenceExt(t, "h")) }); len(got) != 1 || got[0].es == nil {
+		t.Fatalf("set %+v", got)
+	}
+	if got := step(func() { c.Set(a, nil) }); len(got) != 1 || got[0].es != nil || got[0].key != "k1" {
+		t.Fatalf("without evidence %+v", got)
+	}
+	if got := step(func() { c.Remove(a) }); len(got) != 0 {
+		t.Fatalf("removed after none %+v", got)
+	}
+	step(func() { c.Set(a, evidenceExt(t, "h")) })
+	if got := step(func() { c.Remove(a) }); len(got) != 1 || got[0].es != nil {
+		t.Fatalf("removed %+v", got)
+	}
+}
