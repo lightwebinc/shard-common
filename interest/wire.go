@@ -279,8 +279,10 @@ const (
 	// topic, which each hop may check, record or ignore ([Evidence]). It is
 	// not critical: a hop that does not know it skips it, and it never
 	// admits or refuses a topic by itself. A hop passes upward the evidence
-	// of hosts below it, so the hop above sees who asked. Version 1. Not
-	// part of BRC-223.
+	// of hosts below it, so the hop above sees who asked. A record's area
+	// only. A client sends a record that would not fit with its evidence
+	// without it, and sends none to a version 0 hop. Version 1. Not part of
+	// BRC-223.
 	ExtEvidence byte = 0x07
 
 	// ExtTerms, in an ACK, is what the hop offers and asks of this sender:

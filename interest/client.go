@@ -185,6 +185,13 @@ type batch struct {
 	piece  int
 }
 
+// keptObject is an object [Client.Keep] holds.
+type keptObject struct {
+	kind byte
+	data []byte
+	hash [32]byte
+}
+
 // upObject is a proof object being handed to one upstream, piece by piece.
 // An upstream assembles one object per sender at a time.
 type upObject struct {
@@ -230,6 +237,11 @@ type upstream struct {
 	askTerms bool // the terms are to be asked for
 	terms    []byte
 	obj      *upObject
+	// kobj is the kept object being handed over ([Client.Keep]), sent only
+	// while obj is nil or done; kdone the kept objects this upstream has
+	// answered for in this session.
+	kobj  *upObject
+	kdone map[[32]byte]Status
 
 	topics     map[TopicID]*upTopic
 	queue      []TopicID // to say now
@@ -278,7 +290,10 @@ type statusEvent struct {
 type Client struct {
 	cfg ClientConfig
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// kept are the objects to hand over to every upstream and again after
+	// it restarts ([Client.Keep]), in the order kept.
+	kept     []*keptObject
 	hops     uint8
 	want     map[TopicID]*wanted
 	noted    map[TopicID]Status // wanted topics no upstream serves
@@ -507,16 +522,126 @@ func (c *Client) HandOver(kind byte, object []byte) error {
 	for _, u := range c.ups {
 		u.obj = &upObject{kind: kind, data: data, hash: h, pieces: n, acked: make([]bool, n),
 			sent: make(map[int]bool), status: StatusPending}
+		if u.kobj != nil && !u.kobj.done {
+			// The upstream assembles one object at a time: a kept one under
+			// way starts again after this one.
+			u.kobj = nil
+		}
 	}
 	c.mu.Unlock()
 	c.signal()
 	return nil
 }
 
+// stripEvidence is ext without its [ExtEvidence] extensions. An area that
+// does not parse is returned as it is.
+func stripEvidence(ext []byte) []byte {
+	tlvs, err := ParseTLVs(ext)
+	if err != nil {
+		return ext
+	}
+	var out []byte
+	for _, t := range tlvs {
+		if t.Type != ExtEvidence {
+			out = AppendTLV(out, t.Type, t.Value)
+		}
+	}
+	return out
+}
+
+// Keep hands a proof object to every upstream, as HandOver does, and keeps
+// it: an upstream that restarts is handed it again. Objects kept are handed
+// over one after another, after any object HandOver is handing over, which
+// goes first. A relay keeps the sheets of the hosts below it, so the hop
+// above can check their evidence ([ExtEvidence]). Keeping an object kept
+// already does nothing. Bound what you keep: every one is sent again after
+// each restart upstream.
+func (c *Client) Keep(kind byte, object []byte) error {
+	if c.cfg.Sign == nil {
+		return ErrUnsigned
+	}
+	if len(object) == 0 || uint64(len(object)) > 0xFFFFFFFF {
+		return ErrTooLarge
+	}
+	h := sha256.Sum256(object)
+	c.mu.Lock()
+	for _, k := range c.kept {
+		if k.hash == h {
+			c.mu.Unlock()
+			return nil
+		}
+	}
+	c.kept = append(c.kept, &keptObject{kind: kind, data: bytes.Clone(object), hash: h})
+	c.mu.Unlock()
+	c.signal()
+	return nil
+}
+
+// Drop stops keeping the object whose SHA-256 is hash. One being handed
+// over is finished first.
+func (c *Client) Drop(hash [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, k := range c.kept {
+		if k.hash == hash {
+			c.kept = append(c.kept[:i], c.kept[i+1:]...)
+			break
+		}
+	}
+	for _, u := range c.ups {
+		delete(u.kdone, hash)
+	}
+}
+
+// Kept is the state of each object kept at each upstream, by upstream
+// address and object hash: an object not listed for an upstream is not
+// answered yet in its session.
+func (c *Client) Kept() map[netip.AddrPort]map[[32]byte]Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[netip.AddrPort]map[[32]byte]Status, len(c.ups))
+	for _, u := range c.ups {
+		m := make(map[[32]byte]Status, len(u.kdone))
+		for h, st := range u.kdone {
+			m[h] = st
+		}
+		out[u.addr] = m
+	}
+	return out
+}
+
+// nextKept is the object to hand an upstream now: HandOver's while it is
+// not done, else a kept one it has not answered for. The caller holds c.mu.
+func (c *Client) nextKept(u *upstream) *upObject {
+	if u.obj != nil && !u.obj.done {
+		return u.obj
+	}
+	if o := u.kobj; o != nil && !o.done {
+		return o
+	}
+	if o := u.kobj; o != nil && o.done {
+		if u.kdone == nil {
+			u.kdone = make(map[[32]byte]Status)
+		}
+		u.kdone[o.hash] = o.status
+		u.kobj = nil
+	}
+	for _, k := range c.kept {
+		if _, ok := u.kdone[k.hash]; ok {
+			continue
+		}
+		n := (len(k.data) + MaxPiece - 1) / MaxPiece
+		u.kobj = &upObject{kind: k.kind, data: k.data, hash: k.hash, pieces: n, acked: make([]bool, n),
+			sent: make(map[int]bool), status: StatusPending}
+		return u.kobj
+	}
+	return nil
+}
+
 // sendPiece sends the first piece of the object not answered and not in
 // flight. It reports whether it sent one.
 func (c *Client) sendPiece(u *upstream, now int64, out *[]Datagram) bool {
-	o := u.obj
+	o := c.nextKept(u)
 	if o == nil || o.done {
 		return false
 	}
@@ -551,7 +676,7 @@ func (c *Client) sendPiece(u *upstream, now int64, out *[]Datagram) bool {
 // answer for the whole object; a piece answered without one is kept.
 func (c *Client) pieceAck(u *upstream, a *Ack, b *batch) {
 	o := b.obj
-	if o != u.obj || o.done {
+	if (o != u.obj && o != u.kobj) || o.done {
 		return // replaced, or answered already
 	}
 	if a.Result != ResultOK {
@@ -700,6 +825,7 @@ func (c *Client) Farewell() []Datagram {
 		u.token = 0
 		u.inflight = make(map[uint64]*batch)
 		u.obj.forget() // the pieces in flight went with the batches
+		u.kobj.forget()
 	}
 	return out
 }
@@ -970,6 +1096,7 @@ func (c *Client) beginSync(u *upstream, now int64) {
 	u.since = u.nextSeq
 	u.inflight = make(map[uint64]*batch)
 	u.obj.forget() // the pieces in flight went with the batches
+	u.kobj.forget()
 	u.probing = false
 	u.queue = u.queue[:0]
 	u.later = u.later[:0]
@@ -1075,6 +1202,8 @@ func (c *Client) handleAck(u *upstream, a *Ack, now int64) {
 			// old one is gone.
 			u.obj.reset()
 		}
+		// And every kept object is handed over again.
+		u.kobj, u.kdone = nil, nil
 		u.probing = false
 		u.scoped = false
 		c.requeue(u, b)
@@ -1560,6 +1689,11 @@ func (c *Client) sendAnnounce(u *upstream, now int64, out *[]Datagram) (bool, in
 				rec.Lifetime = LifetimeDefault
 			}
 			rec.Ext = t.ext
+			if c.version() == Version0 || HeaderSize+rec.size() > c.limit() {
+				// Evidence never costs a topic: a version 0 hop skips it,
+				// and a record too large with it goes without it.
+				rec.Ext = stripEvidence(rec.Ext)
+			}
 		}
 		if size+rec.size() > c.limit() {
 			if len(m.Records) > 0 {

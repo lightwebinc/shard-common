@@ -165,3 +165,40 @@ func TestEvidenceSkippedWithoutCallback(t *testing.T) {
 		t.Fatalf("live %v stats %+v", r.IsLive("p", topic("a")), r.Stats())
 	}
 }
+
+func TestStripEvidence(t *testing.T) {
+	ev, err := AppendEvidence(nil, []Evidence{{Kind: EvidenceHost, Value: []byte("x")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := AppendTLV(nil, 0x7f, []byte("keep"))
+	got := stripEvidence(append(append([]byte{}, other...), ev...))
+	if !bytes.Equal(got, other) {
+		t.Fatalf("strip = %x, want %x", got, other)
+	}
+	if got := stripEvidence(ev); len(got) != 0 {
+		t.Fatalf("strip only evidence = %x", got)
+	}
+}
+
+func FuzzParseEvidence(f *testing.F) {
+	ev, _ := AppendEvidence(nil, []Evidence{{Kind: EvidenceHost, Value: []byte("seed")}})
+	if tl, err := ParseTLVs(ev); err == nil && len(tl) == 1 {
+		f.Add(tl[0].Value)
+	}
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, v []byte) {
+		es, err := ParseEvidence(v)
+		if err != nil {
+			return
+		}
+		out, err := AppendEvidence(nil, es)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tl, err := ParseTLVs(out)
+		if err != nil || len(tl) != 1 || !bytes.Equal(tl[0].Value, v) {
+			t.Fatalf("round trip %x", v)
+		}
+	})
+}

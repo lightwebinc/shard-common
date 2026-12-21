@@ -155,12 +155,14 @@ type ReceiverConfig struct {
 	// is reference-counted across senders, and the calls arrive in order with
 	// OnChange's, under the same rules.
 	OnDelivery func(topic TopicID, d Delivery, live bool)
-	// OnEvidence is called with the evidence a record carries ([ExtEvidence],
-	// wire version 1), once the record is accepted: the principal, the key
-	// that signed the message (nil when unsigned), the topic and the
+	// OnEvidence is called with the evidence a record carries ([ExtEvidence]
+	// in the record's own area, wire version 1; the first such extension),
+	// each time the record is accepted, refreshes included: the principal,
+	// the key that signed the message (nil when unsigned), the topic and the
 	// entries, which the callback owns. A record refused is not reported,
 	// and evidence that does not parse is skipped: evidence never changes a
-	// record's status. Calls arrive in order with OnChange's, under the same
+	// record's status. Evidence after the records of an ANNOUNCE is not
+	// read. Calls arrive in order with OnChange's, under the same
 	// rules. A topic that stops being live for the principal (OnChange
 	// false) ends what the principal's evidence for it said.
 	OnEvidence func(principal string, key []byte, topic TopicID, es []Evidence)
