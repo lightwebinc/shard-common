@@ -273,7 +273,8 @@ const (
 	// ExtAssign, in an ACK, is where a topic will be found ([Assignment]).
 	ExtAssign byte = 0x04
 
-	// 0x05 (reach) is reserved.
+	// 0x05 (reach) is reserved. 0x07 is reserved and never sent: version 0
+	// of BRC-223 named it signature, which version 1 sends as 0x87.
 
 	// ExtEvidence, in a record's area, is evidence of the hosts that want the
 	// topic, which each hop may check, record or ignore ([Evidence]). It is
@@ -283,7 +284,7 @@ const (
 	// only. A client sends a record that would not fit with its evidence
 	// without it, and sends none to a version 0 hop. Version 1. Not part of
 	// BRC-223.
-	ExtEvidence byte = 0x07
+	ExtEvidence byte = 0x08
 
 	// ExtTerms, in an ACK, is what the hop offers and asks of this sender:
 	// its door key, the modes it accepts, its floor and period. The value is
