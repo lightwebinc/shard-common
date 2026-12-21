@@ -19,6 +19,16 @@
 // answers a higher version with [ResultVersion] and applies nothing. A
 // [Client] speaks version 1 when it signs and version 0 otherwise.
 //
+// # Evidence
+//
+// Beside the proof that admits a topic, a version 1 record may carry
+// evidence of the hosts that want it ([ExtEvidence], not critical, not part
+// of BRC-223): entries of a kind ([EvidenceHost], a host stamp carrier),
+// which a hop checks, records or ignores as its own policy says. A receiver
+// reports the evidence of each accepted record to [ReceiverConfig].OnEvidence
+// and never refuses a record for it. A relay passes upward the evidence of
+// the hosts below it, so the hop above sees who asked.
+//
 // # Admission
 //
 // A receiver with an [Authorizer] checks the signature of every message

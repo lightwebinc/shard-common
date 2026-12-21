@@ -1,6 +1,7 @@
 package interest
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -154,6 +155,15 @@ type ReceiverConfig struct {
 	// is reference-counted across senders, and the calls arrive in order with
 	// OnChange's, under the same rules.
 	OnDelivery func(topic TopicID, d Delivery, live bool)
+	// OnEvidence is called with the evidence a record carries ([ExtEvidence],
+	// wire version 1), once the record is accepted: the principal, the key
+	// that signed the message (nil when unsigned), the topic and the
+	// entries, which the callback owns. A record refused is not reported,
+	// and evidence that does not parse is skipped: evidence never changes a
+	// record's status. Calls arrive in order with OnChange's, under the same
+	// rules. A topic that stops being live for the principal (OnChange
+	// false) ends what the principal's evidence for it said.
+	OnEvidence func(principal string, key []byte, topic TopicID, es []Evidence)
 }
 
 // ReceiverStats counts what a receiver has seen and done.
@@ -185,6 +195,8 @@ type ReceiverStats struct {
 	LiveTopics    int // live now, summed over principals
 	Deliveries    int // honored delivery addresses live now, (topic, address) pairs
 	ResyncsQueued uint64
+	Evidence      uint64 // records whose evidence was reported (OnEvidence)
+	BadEvidence   uint64 // records whose evidence did not parse
 }
 
 type senderKey struct {
@@ -295,6 +307,8 @@ type change struct {
 	topic     TopicID
 	live      bool
 	delivery  *Delivery // set for a change of a delivery address
+	evidence  []Evidence
+	key       []byte // the signer's, with evidence
 }
 
 type deliveryEntry struct {
@@ -898,6 +912,10 @@ func (r *Receiver) apply(s *session, rec *Record, seq uint64, ver byte, now int6
 		r.dropDelivery(rec.Topic, old)
 	}
 
+	if r.cfg.OnEvidence != nil && ver >= 1 {
+		r.evidence(s, rec)
+	}
+
 	// A note on the topic itself, such as unserved at a relay, says more than
 	// one on its address: a topic with no stream is not served at any address.
 	if r.noter != nil {
@@ -941,6 +959,36 @@ func readExt(ext []byte, ver byte) (delivery *Delivery, proof []byte, refuse Sta
 		}
 	}
 	return delivery, proof, StatusOK
+}
+
+// evidence queues the evidence an accepted record carries. The caller holds
+// r.mu. Evidence that does not parse is skipped.
+func (r *Receiver) evidence(s *session, rec *Record) {
+	tlvs, err := ParseTLVs(rec.Ext)
+	if err != nil {
+		return
+	}
+	for _, t := range tlvs {
+		if t.Type != ExtEvidence {
+			continue
+		}
+		es, err := ParseEvidence(t.Value)
+		if err != nil {
+			r.stats.BadEvidence++
+			return
+		}
+		own := make([]Evidence, len(es))
+		for i, e := range es {
+			own[i] = Evidence{Kind: e.Kind, Value: bytes.Clone(e.Value)}
+		}
+		var key []byte
+		if s.signer != "" {
+			key = []byte(s.signer)
+		}
+		r.stats.Evidence++
+		r.events = append(r.events, change{principal: s.principal, topic: rec.Topic, evidence: own, key: key})
+		return
+	}
 }
 
 // holdDelivery records that one more sender holds a topic at an address,
@@ -1572,7 +1620,7 @@ func (r *Receiver) senderAddrs() map[netip.AddrPort]struct{} {
 // for itself.
 func (r *Receiver) flush() {
 	r.mu.Lock()
-	if r.cfg.OnChange == nil && r.cfg.OnDelivery == nil {
+	if r.cfg.OnChange == nil && r.cfg.OnDelivery == nil && r.cfg.OnEvidence == nil {
 		r.events = r.events[:0]
 		r.mu.Unlock()
 		return
@@ -1603,6 +1651,10 @@ func (r *Receiver) flush() {
 		r.mu.Unlock()
 		for _, c := range ev {
 			switch {
+			case c.evidence != nil:
+				if r.cfg.OnEvidence != nil {
+					r.cfg.OnEvidence(c.principal, c.key, c.topic, c.evidence)
+				}
 			case c.delivery != nil:
 				if r.cfg.OnDelivery != nil {
 					r.cfg.OnDelivery(c.topic, *c.delivery, c.live)
