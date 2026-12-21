@@ -316,6 +316,9 @@ const (
 	ObjectContract byte = 3
 	// ObjectIdentity: evidence of who a key belongs to. Reserved.
 	ObjectIdentity byte = 4
+	// ObjectTopic: a provable topic's ownership proof, handed over by its
+	// owner (Internet Postage; not part of BRC-223).
+	ObjectTopic byte = 5
 )
 
 // NoticeSize is one entry of an [ExtNotice] value: a TopicID and a status.
