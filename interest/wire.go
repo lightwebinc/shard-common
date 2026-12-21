@@ -275,6 +275,16 @@ const (
 
 	// 0x05 (reach) is reserved.
 
+	// ExtEvidence, in a record's area, is evidence of the hosts that want the
+	// topic, which each hop may check, record or ignore ([Evidence]). It is
+	// not critical: a hop that does not know it skips it, and it never
+	// admits or refuses a topic by itself. A hop passes upward the evidence
+	// of hosts below it, so the hop above sees who asked. A record's area
+	// only. A client sends a record that would not fit with its evidence
+	// without it, and sends none to a version 0 hop. Version 1. Not part of
+	// BRC-223.
+	ExtEvidence byte = 0x07
+
 	// ExtTerms, in an ACK, is what the hop offers and asks of this sender:
 	// its door key, the modes it accepts, its floor and period. The value is
 	// the hop's ([Authorizer.Terms]); this package does not read it. It is
@@ -305,6 +315,75 @@ const (
 	// ProofContract: the SHA-256 of a signed contract this hop holds.
 	ProofContract byte = 3
 )
+
+// Kinds of an [Evidence] entry.
+const (
+	// EvidenceHost: a host stamp carrier, raw (Internet Postage, an open
+	// stamp: 1bsv-ops docs/design/service/host-stamps.md). Its sheet travels
+	// as an [ObjectSheet].
+	EvidenceHost byte = 1
+)
+
+// Evidence is one entry of an [ExtEvidence] value: a kind and its value.
+// The value is the kind's; this package does not read it.
+//
+//	Offset  Size  Field
+//	  0       1   Kind
+//	  1       2   Len     big-endian
+//	  3       …   Value
+type Evidence struct {
+	Kind  byte
+	Value []byte
+}
+
+// ErrEvidence is an [ExtEvidence] value that does not parse.
+var ErrEvidence = errors.New("interest: evidence does not parse")
+
+// AppendEvidence appends an [ExtEvidence] extension holding es to a
+// record's area. It returns dst unchanged when es is empty, and an error
+// when the value would not fit in an extension.
+func AppendEvidence(dst []byte, es []Evidence) ([]byte, error) {
+	if len(es) == 0 {
+		return dst, nil
+	}
+	n := 0
+	for _, e := range es {
+		if len(e.Value) > 0xFFFF {
+			return dst, ErrEvidence
+		}
+		n += 3 + len(e.Value)
+	}
+	if n > 0xFFFF {
+		return dst, ErrEvidence
+	}
+	dst = append(dst, ExtEvidence, byte(n>>8), byte(n))
+	for _, e := range es {
+		dst = append(dst, e.Kind, byte(len(e.Value)>>8), byte(len(e.Value)))
+		dst = append(dst, e.Value...)
+	}
+	return dst, nil
+}
+
+// ParseEvidence decodes the value of an [ExtEvidence] extension. The values
+// alias v. An empty entry, or one whose length runs past v, does not parse.
+func ParseEvidence(v []byte) ([]Evidence, error) {
+	var es []Evidence
+	for len(v) > 0 {
+		if len(v) < 3 {
+			return nil, ErrEvidence
+		}
+		n := int(v[1])<<8 | int(v[2])
+		if n == 0 || len(v) < 3+n {
+			return nil, ErrEvidence
+		}
+		es = append(es, Evidence{Kind: v[0], Value: v[3 : 3+n : 3+n]})
+		v = v[3+n:]
+	}
+	if len(es) == 0 {
+		return nil, ErrEvidence
+	}
+	return es, nil
+}
 
 // Kinds of a proof object, carried in PROOF messages.
 const (

@@ -956,3 +956,60 @@ func TestAnswerToTheTopicBeforeItsProofIsNotReported(t *testing.T) {
 		t.Fatalf("statuses %v, want OK last", seen)
 	}
 }
+
+// TestKeep: kept objects go up one after another after a HandOver object,
+// once each, and again to an upstream that restarts; Drop forgets one.
+func TestKeep(t *testing.T) {
+	auth := &toyAuth{}
+	pol := &testPolicy{}
+	n, c, _ := signedPair(t, auth, pol, toySign("k"))
+	n.loss = 0.1
+	a, b, h := []byte("kept a"), make([]byte, 2*MaxPiece+7), []byte("handed")
+	for i := range b {
+		b[i] = byte(i * 7)
+	}
+	for _, o := range [][]byte{a, b, a} {
+		if err := c.Keep(ObjectSheet, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.HandOver(ObjectSheet, h); err != nil {
+		t.Fatal(err)
+	}
+	c.Add(topic("a"))
+	n.kick()
+	n.run(time.Minute)
+	ha, hb := sha256.Sum256(a), sha256.Sum256(b)
+	k := c.Kept()[rcvAddr]
+	if k[ha] != StatusOK || k[hb] != StatusOK || len(k) != 2 {
+		t.Fatalf("kept %v", k)
+	}
+	auth.mu.Lock()
+	got := append([][]byte(nil), auth.objects...)
+	auth.mu.Unlock()
+	if len(got) != 3 || !bytes.Equal(got[0], h) {
+		t.Fatalf("objects %d, first %q", len(got), got[0])
+	}
+
+	c.Drop(ha)
+	n.loss = 0
+	auth2 := &toyAuth{}
+	n.addReceiver(rcvAddr, NewReceiver(ReceiverConfig{Policy: pol, Authorizer: auth2}))
+	n.run(time.Duration(DefaultLifetimes.Default/3)*time.Second + time.Minute)
+	auth2.mu.Lock()
+	again := append([][]byte(nil), auth2.objects...)
+	auth2.mu.Unlock()
+	if len(again) != 2 || !bytes.Equal(again[0], h) || !bytes.Equal(again[1], b) {
+		t.Fatalf("after the restart: %d objects", len(again))
+	}
+	if k := c.Kept()[rcvAddr]; len(k) != 1 || k[hb] != StatusOK {
+		t.Fatalf("kept after restart %v", k)
+	}
+}
+
+func TestKeepNeedsSigning(t *testing.T) {
+	c := NewClient(ClientConfig{SenderID: 1, Upstreams: []netip.AddrPort{rcvAddr}})
+	if err := c.Keep(ObjectSheet, []byte{1}); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("%v", err)
+	}
+}
