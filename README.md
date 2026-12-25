@@ -12,6 +12,8 @@ by `shard-proxy`, `shard-listener`, `retry-endpoint`, `subtx-generator`,
 `shard-manifest`, `teranode-bridge`, `arcade-bridge`, `beef-generator`,
 `overlay-bridge`, and `multicast-test`.
 
+![The programs of the pipeline import shard-common, the one library that holds their shared wire formats, group addressing, flow numbering and helpers](docs/figures/shared-library.svg)
+
 ## Packages
 
 | Package    | Purpose                                                                 |
