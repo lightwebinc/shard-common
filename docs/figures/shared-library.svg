@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <title id="t">shard-common: the shared library of the multicast pipeline</title>
+  <desc id="d">shard-proxy, shard-listener, retry-endpoint and the other programs of the pipeline all import shard-common. The library holds the wire formats, the derivation of a multicast group from a transaction ID, flow numbering, dedup and cache, group joins and shared logging, so every program speaks the same protocol.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b93f5"/>
+    </marker>
+    <style>
+      .box { fill: #14171e; stroke: #4a5366; stroke-width: 1.5; }
+      .node { fill: #0b1426; stroke: #5b93f5; stroke-width: 1.5; }
+      .key { fill: #2f6fde; }
+      .h { font-size: 15px; font-weight: 650; fill: #eef1f7; }
+      .s { font-size: 12.5px; fill: #b4bccb; }
+      .w { font-size: 15px; font-weight: 650; fill: #ffffff; }
+      .wb { font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .lab { font-size: 12px; fill: #b4bccb; }
+      .line { stroke: #9aa3b5; stroke-width: 1.6; fill: none; }
+      .plane { stroke: #5b93f5; stroke-width: 2.4; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="400" fill="#000000"/>
+
+  <!-- programs -->
+  <rect class="box" x="24" y="40" width="170" height="86" rx="12"/>
+  <text class="h" x="40" y="70">shard-proxy</text>
+  <text class="s" x="40" y="90">sends frames to</text>
+  <text class="s" x="40" y="107">multicast groups</text>
+
+  <rect class="box" x="24" y="157" width="170" height="86" rx="12"/>
+  <text class="h" x="40" y="187">shard-listener</text>
+  <text class="s" x="40" y="207">receives them and</text>
+  <text class="s" x="40" y="224">forwards downstream</text>
+
+  <rect class="box" x="24" y="274" width="170" height="86" rx="12"/>
+  <text class="h" x="40" y="304">Other programs</text>
+  <text class="s" x="40" y="324">retry-endpoint, bridges,</text>
+  <text class="s" x="40" y="341">generators, test tools</text>
+
+  <path class="line" d="M194 83H220V180H246" marker-end="url(#a)"/>
+  <path class="line" d="M194 200H246" marker-end="url(#a)"/>
+  <path class="line" d="M194 317H220V220H246" marker-end="url(#a)"/>
+
+  <!-- library -->
+  <rect class="key" x="250" y="130" width="200" height="140" rx="12"/>
+  <text class="w" x="266" y="162">shard-common</text>
+  <text class="wb" x="266" y="190">one Go library they all</text>
+  <text class="wb" x="266" y="208">import, so every program</text>
+  <text class="wb" x="266" y="226">speaks the same</text>
+  <text class="wb" x="266" y="244">wire protocol</text>
+
+  <path class="plane" d="M450 200H486" marker-end="url(#b)"/>
+
+  <!-- packages -->
+  <rect class="node" x="490" y="24" width="446" height="340" rx="14"/>
+  <text class="h" x="506" y="50">What is in it</text>
+
+  <rect class="box" x="506" y="64" width="200" height="88" rx="9"/>
+  <text class="h" x="520" y="92">Wire formats</text>
+  <text class="s" x="520" y="113">frame, bundle, objfmt:</text>
+  <text class="s" x="520" y="130">encode and decode</text>
+
+  <rect class="box" x="720" y="64" width="200" height="88" rx="9"/>
+  <text class="h" x="734" y="92">Group addresses</text>
+  <text class="s" x="734" y="113">shard: transaction ID to</text>
+  <text class="s" x="734" y="130">IPv6 multicast group</text>
+
+  <rect class="box" x="506" y="162" width="200" height="88" rx="9"/>
+  <text class="h" x="520" y="190">Flow numbering</text>
+  <text class="s" x="520" y="211">seqhash, sequence:</text>
+  <text class="s" x="520" y="228">a counter for each flow</text>
+
+  <rect class="box" x="720" y="162" width="200" height="88" rx="9"/>
+  <text class="h" x="734" y="190">Dedup and cache</text>
+  <text class="s" x="734" y="211">txidset, cache: seen</text>
+  <text class="s" x="734" y="228">transaction IDs, stores</text>
+
+  <rect class="box" x="506" y="260" width="200" height="88" rx="9"/>
+  <text class="h" x="520" y="288">Joins and interest</text>
+  <text class="s" x="520" y="309">netjoin, bootstrap,</text>
+  <text class="s" x="520" y="326">manifest, interest</text>
+
+  <rect class="box" x="720" y="260" width="200" height="88" rx="9"/>
+  <text class="h" x="734" y="288">Operations</text>
+  <text class="s" x="734" y="309">logging, hostinfo,</text>
+  <text class="s" x="734" y="326">tracing</text>
+</svg>
