@@ -151,7 +151,8 @@ sit at the syscall sites that observe the error:
 - `SO_RCVBUF`/`SO_SNDBUF` requested-vs-granted mismatch at startup → Warn with
   requested/actual (the kernel silently clamps to `net.core.rmem_max`).
 - `netjoin.Join` failure, especially `ENOBUFS` from exceeding `mld_max_msf`
-  source filters (`(S,G)` joins) → Error with `group`, `errno`, `syscall`.
+  source filters (SSM) → Error with `group`, `errno`, `syscall`. This is the
+  exact failure mode the SSM design warns about.
 
 These are cheap (error paths, not the success hot path) and turn opaque drops
 into actionable, host-attributed events.

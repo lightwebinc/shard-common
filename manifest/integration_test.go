@@ -17,8 +17,8 @@ import (
 // across a loopback UDP socket, receive and decode it, upsert into a
 // registry, and confirm the evaluator adopts the value after quorum +
 // hysteresis. Posture-agnostic at the wire level; the same code path
-// runs whatever the kernel multicast filter, since the manifest format is
-// identical.
+// runs under Postures A (ASM) and C (SSM) since the manifest format is
+// identical; only the kernel multicast filter differs.
 func TestIntegration_WireRoundTrip(t *testing.T) {
 	// 1. Stand up a loopback UDP socket pair: sender → receiver.
 	addr, err := net.ResolveUDPAddr("udp6", "[::1]:0")
@@ -220,7 +220,7 @@ func TestIntegration_SuccessorPipelineAdopts(t *testing.T) {
 			Groups:           []uint16{0, 1},
 			Successor: &frame.SuccessorBlock{
 				ShardBits:       9, // +1 from active
-				Flags:           frame.SuccessorFlagReserved0,
+				Flags:           frame.SuccessorFlagSourceModeSSM,
 				TransitionEpoch: successorEpoch,
 			},
 		}
@@ -259,8 +259,8 @@ func TestIntegration_SuccessorPipelineAdopts(t *testing.T) {
 	if adopted.Successor.ShardBits != 9 {
 		t.Errorf("Successor.ShardBits = %d, want 9", adopted.Successor.ShardBits)
 	}
-	if adopted.Successor.SourceModeSSM { // the reserved successor bit is ignored on read
-		t.Errorf("Successor.SourceModeSSM = true, want false")
+	if !adopted.Successor.SourceModeSSM {
+		t.Errorf("Successor.SourceModeSSM = false, want true")
 	}
 	if adopted.Successor.TransitionEpoch != successorEpoch {
 		t.Errorf("Successor.TransitionEpoch = %d, want %d", adopted.Successor.TransitionEpoch, successorEpoch)

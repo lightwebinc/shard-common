@@ -45,8 +45,8 @@ func TestShardManifest_RoundTrip_List(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeShardManifest: %v", err)
 	}
-	if want := m.Flags &^ ShardManifestFlagReserved3; got.Flags != want {
-		t.Errorf("Flags = 0x%02X, want 0x%02X", got.Flags, want)
+	if got.Flags != m.Flags {
+		t.Errorf("Flags = 0x%02X, want 0x%02X", got.Flags, m.Flags)
 	}
 	if got.SrcIPv6 != m.SrcIPv6 {
 		t.Errorf("SrcIPv6 mismatch")
@@ -275,7 +275,7 @@ func makeSrc(b byte) [16]byte {
 
 func TestShardManifest_RoundTrip_WithSources(t *testing.T) {
 	m := makeShardManifest()
-	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagReserved3
+	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagSourceModeSSM
 	m.Sources = [][16]byte{makeSrc(0x01), makeSrc(0x02), makeSrc(0x03)}
 
 	buf := make([]byte, ShardManifestSize(m))
@@ -292,8 +292,8 @@ func TestShardManifest_RoundTrip_WithSources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeShardManifest: %v", err)
 	}
-	if want := m.Flags &^ ShardManifestFlagReserved3; got.Flags != want {
-		t.Errorf("Flags = 0x%02X, want 0x%02X", got.Flags, want)
+	if got.Flags != m.Flags {
+		t.Errorf("Flags = 0x%02X, want 0x%02X", got.Flags, m.Flags)
 	}
 	if len(got.Sources) != len(m.Sources) {
 		t.Fatalf("Sources len = %d, want %d", len(got.Sources), len(m.Sources))
@@ -376,35 +376,24 @@ func TestShardManifest_Decode_RejectsSourcesWithoutValidFlag(t *testing.T) {
 	}
 }
 
-// TestShardManifest_ReservedBitsNeverSet: the reserved flag bits (once the
-// source-mode bits) are never put on the wire, whatever the caller sets, and
-// are cleared on read when a peer sets them.
-func TestShardManifest_ReservedBitsNeverSet(t *testing.T) {
+func TestShardManifest_SourceModeSSM_FlagOnly(t *testing.T) {
+	// SourceModeSSM is independent of SourcesValid: a manifest may declare
+	// the data plane uses SSM without contributing any sources of its own.
 	m := makeShardManifest()
-	m.Flags |= ShardManifestFlagReserved3 | ShardManifestFlagSuccessorValid
-	m.Successor = makeSuccessor()
-	m.Successor.Flags = 0xFF
+	m.Flags |= ShardManifestFlagSourceModeSSM
 	buf := make([]byte, ShardManifestSize(m))
 	if _, err := EncodeShardManifest(m, buf); err != nil {
 		t.Fatalf("EncodeShardManifest: %v", err)
 	}
-	if buf[7]&ShardManifestFlagReserved3 != 0 {
-		t.Fatalf("reserved manifest bit on the wire: flags 0x%02X", buf[7])
-	}
-	succ := ShardManifestHeaderSize + 2*len(m.Groups)
-	if buf[succ+17]&SuccessorFlagReserved0 != 0 {
-		t.Fatalf("reserved successor bit on the wire: 0x%02X", buf[succ+17])
-	}
-	// A peer that sets them anyway: read as clear.
-	buf[7] |= ShardManifestFlagReserved3
-	buf[succ+17] |= SuccessorFlagReserved0
-	recomputeCRC(buf)
 	got, err := DecodeShardManifest(buf)
 	if err != nil {
 		t.Fatalf("DecodeShardManifest: %v", err)
 	}
-	if got.Flags&ShardManifestFlagReserved3 != 0 || got.Successor.Flags&SuccessorFlagReserved0 != 0 {
-		t.Errorf("reserved bits read as set: flags 0x%02X, successor 0x%02X", got.Flags, got.Successor.Flags)
+	if got.Flags&ShardManifestFlagSourceModeSSM == 0 {
+		t.Errorf("SourceModeSSM flag lost in round-trip")
+	}
+	if len(got.Sources) != 0 {
+		t.Errorf("Sources = %v, want empty", got.Sources)
 	}
 }
 
@@ -419,7 +408,7 @@ func recomputeCRC(buf []byte) {
 func makeSuccessor() *SuccessorBlock {
 	s := &SuccessorBlock{
 		ShardBits:       5,
-		Flags:           SuccessorFlagReserved0,
+		Flags:           SuccessorFlagSourceModeSSM,
 		TransitionEpoch: 1746900000,
 	}
 	for i := range s.GenerationID {
@@ -456,8 +445,8 @@ func TestShardManifest_RoundTrip_WithSuccessor(t *testing.T) {
 	if got.Successor.ShardBits != m.Successor.ShardBits {
 		t.Errorf("Successor.ShardBits = %d, want %d", got.Successor.ShardBits, m.Successor.ShardBits)
 	}
-	if want := m.Successor.Flags &^ SuccessorFlagReserved0; got.Successor.Flags != want {
-		t.Errorf("Successor.Flags = 0x%02X, want 0x%02X", got.Successor.Flags, want)
+	if got.Successor.Flags != m.Successor.Flags {
+		t.Errorf("Successor.Flags = 0x%02X, want 0x%02X", got.Successor.Flags, m.Successor.Flags)
 	}
 	if got.Successor.TransitionEpoch != m.Successor.TransitionEpoch {
 		t.Errorf("Successor.TransitionEpoch = %d, want %d",
@@ -468,7 +457,7 @@ func TestShardManifest_RoundTrip_WithSuccessor(t *testing.T) {
 func TestShardManifest_RoundTrip_WithSuccessorAndSources(t *testing.T) {
 	// Successor block sits after sources; verify both decode correctly.
 	m := makeShardManifest()
-	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagReserved3 | ShardManifestFlagSuccessorValid
+	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagSourceModeSSM | ShardManifestFlagSuccessorValid
 	m.Sources = [][16]byte{makeSrc(0x10), makeSrc(0x11)}
 	m.Successor = makeSuccessor()
 

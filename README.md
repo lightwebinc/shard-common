@@ -27,34 +27,35 @@ by `shard-proxy`, `shard-listener`, `retry-endpoint`, `subtx-generator`,
 | `pow`      | Stateless block-header proof-of-work gate: one double-SHA256 + big-int compare against the header's claimed target plus a configurable difficulty floor. Permissionless ingress spam filter, deliberately **not** full consensus validation (no chain context). |
 | `cache`    | Modular TTL'd KV backend with atomic `SetNX` (create-only). Implementations: `memory`, `arena` (in-memory, one block allocated at start), `redis` (Redis/Valkey/Dragonfly/Cluster), `aerospike` (Community Edition). Shared by `txidset` (tier-2) and the retry-endpoint frame store. See [`docs/cache-backend.md`](docs/cache-backend.md). |
 | `txidset`  | Two-tier TxID dedup: tier-1 in-process LRU (zero-alloc hot path) + optional tier-2 `cache.Backend` SETNX; fail-open on backend errors |
-| `netjoin`  | IPv6 multicast `Join`/`Leave`: branches `IPV6_JOIN_GROUP` (ASM) and `MCAST_JOIN_SOURCE_GROUP` (source-filtered `(S,G)`, RFC 3678) by source-list presence; token-bucket `Limiter` and `Jitter` helper for cold-start storm protection at scale. |
+| `netjoin`  | IPv6 multicast `Join`/`Leave`: branches `IPV6_JOIN_GROUP` (ASM) and `MCAST_JOIN_SOURCE_GROUP` (SSM, RFC 3678) by source-list presence; token-bucket `Limiter` and `Jitter` helper for cold-start storm protection at scale. Powers the SSM join sites in every receiver. |
 | `teewire`  | Loopback tee envelope (24-byte header, magic `TEE1`): carries a mirrored datagram's original source so a co-resident retry-endpoint's per-source cache counters stay truthful when fed over loopback (listener `-retry-tee` → retry `-tee-listen`). Loopback-only trust model; see the package godoc. |
 | `teering`  | Shared-memory tee ring (file on `/dev/shm`, one producer, one consumer): carries a proxy's mirrored datagrams to a co-located retry-endpoint without the loopback UDP stack (proxy `-retry-tee-ring` → retry `-tee-ring`). Linux and FreeBSD; see the package godoc for the layout. |
-| `bootstrap`| DNS-resolving source-set tracker for source-filtered `(S,G)` bootstrap lists: fail-closed startup, last-good retention on refresh failures, diff-callback for join/leave plumbing. |
+| `bootstrap`| DNS-resolving source-set tracker for SSM `(S,G)` bootstrap lists: fail-closed startup, last-good retention on refresh failures, diff-callback for join/leave plumbing. |
 | `manifest` | BRC-139 auto-shard-config consumer: TTL-bounded `Registry` keyed on `(SrcIPv6, InstanceID)` and an `Evaluator` implementing the normative consumer profile (Authoritative quorum, hysteresis, ±1 ShardBits shift bound, manual-pin precedence, divergence telemetry, Successor-block adoption for live re-sharding). Powers proxy and listener auto-config when `-manifest-consumer-enabled` is set. |
 | `logging`  | Unified structured-logging entrypoint for every binary: `Init` installs a process-wide `slog` default with the `service.{name,instance.id,version}` identity triple (shared with OTLP metrics) and returns a runtime `*slog.LevelVar`; `LevelHandler` (HTTP `/loglevel`), `InstallSIGHUPToggle`, and a `Throttle` (log-once-then-count) for the data-plane/error log-economy discipline. JSON→stdout, text→stderr. See [`docs/logging.md`](docs/logging.md). |
 | `hostinfo` | One-shot host inventory (`Gather` → `host.inventory` log event): OS/kernel, CPU, memory, per-NIC facts incl. **both IPv4 and IPv6** addresses + link speed/driver (Linux sysfs), and the multicast-gating sysctls. Pure-Go (gopsutil); best-effort, never fails startup. |
 | `interest` | Topic interest (BRC-223; wire versions 0 and 1, not frozen): a consumer tells its multicast delivery edge, hop by hop through any relays, which overlay topics it wants now. `Receiver` and `Client` do no I/O and read no clock; `ServeReceiver` and `RunClient` bind them to UDP. Version 1 adds a signature on each message and a proof per topic, checked by an `Authorizer` the hop supplies (no cryptography in this package), and evidence of the hosts that want a topic (`ExtEvidence`, reported to `OnEvidence`). Interest stops at the edge. See the package godoc. |
 | `tracing`  | Opt-in OpenTelemetry tracer for control-plane flows. `Init` returns a **no-op tracer when sampling ≤ 0 or no OTLP endpoint** (zero cost); otherwise an OTLP/gRPC exporter mirroring the metrics OTLP path. MUST NOT be wired into the packet hot path. |
 
-Data-plane groups are `FF0X::B` only. The `shard` package's `Prefix(mode,
-scope)` yields `FF05` for site scope and rejects ASM at global scope per
-RFC 8815; its source-mode values other than ASM are deprecated.
+The `shard` package also exposes the SSM addressing helpers: `SourceMode`
+(asm|ssm), `Scope` (site|global), and `Prefix(mode, scope)` which yields
+`FF05` (ASM site), `FF35` (SSM site), `FF3E` (SSM global) and rejects ASM
+at global scope per RFC 8815.
 
-The `frame.ShardManifest` codec implements BRC-139's live-resharding and
-BRC-148 domain extensions. Bit 3 of the manifest flags, bit 0 of a
-Successor block's flags and bit 0 of a domain descriptor's flags are
-reserved: the encoder never sets them and the decoder clears them. The
-defined bits are `ShardManifestFlagSourcesValid` (bit 4), `ShardManifestFlagPilotOnly`
+The `frame.ShardManifest` codec implements BRC-139's SSM,
+live-resharding, and BRC-148 domain extensions: `ShardManifestFlagSourceModeSSM`
+(bit 3), `ShardManifestFlagSourcesValid` (bit 4), `ShardManifestFlagPilotOnly`
 (bit 5), `ShardManifestFlagSuccessorValid` (bit 6),
 `ShardManifestFlagDomainsValid` (bit 7),
 `SourceCount` at bytes [42:44], the trailing `SourceCount × 16`-byte sources
 payload, the 24-byte `SuccessorBlock` carrying
 `(GenerationID, ShardBits, Flags, TransitionEpoch)` for in-flight generation
 transitions, and the trailing BRC-148 Domains section (up to 15 per-plane
-24-byte descriptors, each with an optional per-domain Successor block). See
+24-byte descriptors, each with an optional per-domain Successor block). See the
+[Source-Specific Multicast](https://github.com/lightwebinc/bsv-multicast/blob/main/DESIGN.md#source-specific-multicast-ssm)
+and
 [Automatic Shard Configuration](https://github.com/lightwebinc/bsv-multicast/blob/main/DESIGN.md#automatic-shard-configuration)
-for the system-level design.
+for the system-level designs.
 
 ## Documentation
 

@@ -1,6 +1,6 @@
 // Package bootstrap maintains a live set of IPv6 source addresses resolved
 // from a list of DNS names and/or IPv6 literals. It is intended to drive
-// the per-control-group bootstrap source lists used for source-filtered (S,G) joins on the
+// the per-control-group bootstrap source lists used for SSM joins on the
 // beacon, manifest, and subtree-announce groups.
 //
 // Resolution semantics:
