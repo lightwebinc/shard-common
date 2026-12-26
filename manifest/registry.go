@@ -55,10 +55,13 @@ func (e *Entry) Authoritative() bool {
 	return e.Flags&frame.ShardManifestFlagAuthoritative != 0
 }
 
-// SourceModeSSM reports the announcer's declared data-plane addressing
-// model (true ⇒ SSM, false ⇒ ASM).
-func (e *Entry) SourceModeSSM() bool {
-	return e.Flags&frame.ShardManifestFlagSourceModeSSM != 0
+// SourceModeSSM is always false: the flag bit it read is reserved
+// ([frame.ShardManifestFlagReserved3]) and ignored, as the data plane uses
+// FF0X::B groups only.
+//
+// Deprecated: kept so existing callers build.
+func (*Entry) SourceModeSSM() bool {
+	return false
 }
 
 // PilotOnly reports whether the announcer is a pilot/assignment-only

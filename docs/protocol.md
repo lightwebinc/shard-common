@@ -229,34 +229,33 @@ sources are global/ULA `/128`s). Codec: `shard-common/teewire`
 | `GroupBlockBroadcast` | `0xFFFE` | BRC-131 block announce + BRC-133 coinbase (deprecated) + BRC-134 anchor channel (configured scope; BRC-129 names global FF0E as the inter-domain posture) |
 | `DefaultGroupID` | `0x000B` | IANA Bitcoin multicast group-id (`FF0X::B`) |
 
-## 10. Source-Specific Multicast (RFC 4607)
+## 10. Multicast addressing and joins
 
-See [Source-Specific Multicast](https://github.com/lightwebinc/bsv-multicast/blob/main/DESIGN.md#source-specific-multicast-ssm)
-for the system-level design. shard-common provides three building
-blocks used by every multicast-aware repo:
+Data-plane groups are `FF0X::B` only. shard-common provides three
+building blocks used by every multicast-aware repo:
 
 ### 10.1 Addressing: `shard.Prefix(mode, scope)`
 
 | Mode | Site scope (intra-domain) | Global scope (inter-domain)                       |
 | ---- | ------------------------- | ------------------------------------------------- |
 | ASM  | `FF05::B:idx` (default)   | rejected; RFC 8815 deprecates inter-domain ASM    |
-| SSM  | `FF35::B:idx`             | `FF3E::B:idx`                                     |
 
-`SourceMode` (`asm`|`ssm`) and `Scope` (`site`|`global`) are exposed by
-the `shard` package with `String()` / `ParseSourceMode` / `ParseScope`
-helpers. The `(ASM, global)` combination returns an explicit RFC 8815
-error from `Prefix()`.
+`SourceMode` and `Scope` (`site`|`global`) are exposed by the `shard`
+package with `String()` / `ParseSourceMode` / `ParseScope` helpers.
+Source modes other than ASM are deprecated and kept only so existing
+callers build. The `(ASM, global)` combination returns an explicit
+RFC 8815 error from `Prefix()`.
 
 ### 10.2 Receiver-side joins: `netjoin.Join`
 
 ```go
 err := netjoin.Join(fd, ifaceIdx, group, sources)
 //   sources == nil → IPV6_JOIN_GROUP        (ASM, *,G)
-//   sources != nil → MCAST_JOIN_SOURCE_GROUP (SSM, S,G per source)
+//   sources != nil → MCAST_JOIN_SOURCE_GROUP (S,G per source)
 ```
 
 The branch is selected by source-list presence so consumer code shares
-one call site for both ASM and SSM. `netjoin.Leave` mirrors the API,
+one call site for both `(*,G)` and `(S,G)` joins. `netjoin.Leave` mirrors the API,
 and `netjoin.Limiter` (token bucket) + `netjoin.Jitter` (startup
 randomization) protect the kernel mfib and upstream MLDv2 querier
 against cold-start storms at the hundreds-of-publishers scale.
@@ -264,7 +263,7 @@ against cold-start storms at the hundreds-of-publishers scale.
 ### 10.3 Bootstrap source-list resolver: `bootstrap.Resolver`
 
 `bootstrap.Resolver` resolves a list of DNS names and/or IPv6 literals
-to a live set of IPv6 addresses for SSM `(S,G)` joins:
+to a live set of IPv6 addresses for `(S,G)` joins:
 
 - Startup is synchronous and fail-closed (errors if no entry resolves
   to ≥1 AAAA record).
@@ -274,14 +273,14 @@ to a live set of IPv6 addresses for SSM `(S,G)` joins:
 - `OnChange(added, removed)` callback fires after each diff so callers
   can plumb the result straight into `netjoin.Join` / `netjoin.Leave`.
 
-### 10.4 BRC-139 ShardManifest SSM wire format
+### 10.4 BRC-139 ShardManifest flag bits
 
-`frame.ShardManifest` carries three SSM-related flag bits and an
-optional sources payload, plus two further extension bits:
+`frame.ShardManifest` carries these flag bits and an optional sources
+payload:
 
 | Bit | Constant                        | Meaning                                                                                                            |
 | --- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| 3   | `ShardManifestFlagSourceModeSSM` | Announcer declares the data plane uses SSM (FF3x prefix per `shard.Prefix(SSM, scope)`).                          |
+| 3   | `ShardManifestFlagReserved3`    | Reserved. The encoder never sets it and the decoder clears it; so are bit 0 of a Successor block's flags and bit 0 of a domain descriptor's flags. The constants once named for these bits are deprecated aliases. |
 | 4   | `ShardManifestFlagSourcesValid` | Trailing payload includes `SourceCount × 16` bytes of publisher source IPv6 addresses (network byte order).        |
 | 5   | `ShardManifestFlagPilotOnly`    | Manifest is exclusively a pilot/assignment broadcast (desired fleet state, not the announcer's own joins). Implies `Authoritative=1`; consumers MUST reject `PilotOnly=1 && Authoritative=0` as malformed. |
 | 6   | `ShardManifestFlagSuccessorValid` | A 24-byte Successor block `(GenerationID, ShardBits, Flags, TransitionEpoch)` follows the sources payload (live re-sharding). Requires `Authoritative=1`; the codec rejects a successor `ShardBits` more than ±1 from the announcer's. |

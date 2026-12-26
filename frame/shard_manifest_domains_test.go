@@ -83,12 +83,14 @@ func TestDomainsRoundTrip(t *testing.T) {
 	}
 	b := got.Domains[0]
 	if b.DomainID != 0x1 || b.ShardBits != 12 || b.SlotSpan != 1 ||
-		b.Flags != (DomainFlagSourceModeSSM|DomainFlagActive) || b.Version != 0 ||
+		b.Flags != DomainFlagActive || // the reserved bit set on send is cleared
+		b.Version != 0 ||
 		b.GenerationID != m.Domains[0].GenerationID || b.Successor != nil {
 		t.Errorf("beef descriptor mismatch: %+v", b)
 	}
 	s := got.Domains[1].Successor
-	if s == nil || s.ShardBits != 5 || s.Flags != SuccessorFlagSourceModeSSM ||
+	if s == nil || s.ShardBits != 5 || s.Flags != 0 || // reserved bit cleared
+
 		s.TransitionEpoch != 1234 || s.GenerationID != d2.Successor.GenerationID {
 		t.Errorf("per-domain successor mismatch: %+v", s)
 	}

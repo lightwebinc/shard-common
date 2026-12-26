@@ -261,8 +261,8 @@ func TestEvaluator_SuccessorAdoption(t *testing.T) {
 	if got.Successor.ShardBits != 9 {
 		t.Errorf("Successor.ShardBits = %d, want 9", got.Successor.ShardBits)
 	}
-	if !got.Successor.SourceModeSSM {
-		t.Errorf("Successor.SourceModeSSM = false, want true")
+	if got.Successor.SourceModeSSM { // the reserved successor bit is ignored on read
+		t.Errorf("Successor.SourceModeSSM = true, want false")
 	}
 }
 
