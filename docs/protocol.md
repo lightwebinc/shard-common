@@ -247,10 +247,10 @@ the `shard` package with `String()` / `ParseSourceMode` / `ParseScope`
 helpers. The `(ASM, global)` combination returns an explicit RFC 8815
 error from `Prefix()`.
 
-SSM keeps the registered FF0X::B block. FF3x::B is never used: RFC 3307
-s4.1 requires IANA-assigned group IDs to use P=0, T=0, and RFC 4607 s1
-calls FF3x::0000:0000 to FF3x::3FFF:FFFF invalid. Routers run SSM on
-FF0X::B by adding it to their SSM range (RFC 4604 s2).
+SSM keeps the registered FF0X::B block: RFC 3307 s4.1 requires multicast
+addresses assigned by IANA (here FF0X::B:0 to FF0X::B:FFFF) to use P=0,
+T=0. Routers run SSM on FF0X::B by applying SSM semantics to every FF0X
+group range in use (RFC 4604 s2).
 
 ### 10.2 Receiver-side joins: `netjoin.Join`
 

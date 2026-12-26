@@ -92,10 +92,9 @@ func ParseScope(s string) (Scope, error) {
 //	(SSM,  global) → 0xFF0E
 //
 // Fabric groups always sit in the IANA-registered block FF0X::B:idx.
-// SSM does not change the prefix: RFC 3307 s4.1 requires IANA-assigned
-// group IDs to use P=0, T=0, and RFC 4607 s1 calls FF3x::0000:0000 to
-// FF3x::3FFF:FFFF invalid, so FF3x::B is never used. Source-specific
-// operation on FF0X::B is a router policy (RFC 4604 s2 lets routers apply
+// SSM keeps the prefix: RFC 3307 s4.1 requires multicast addresses
+// assigned by IANA (here FF0X::B:0 to FF0X::B:FFFF) to use P=0, T=0.
+// Source-specific operation on FF0X::B is a router policy (RFC 4604 s2 lets routers apply
 // SSM semantics outside the IANA SSM range).
 //
 // An error is returned for (ASM, global). All other combinations are
