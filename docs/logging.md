@@ -57,7 +57,7 @@ discipline**. Each new call site has an obvious home.
 | 1 | **Lifecycle** | Info | no | `shard-proxy starting`, `received signal, starting drain`, `drain complete`, `all workers stopped`, `shutdown complete` | base only |
 | 2 | **Config / capability** | Info | no | the capability summary as **one** `startup.config` event, not one line per feature | capabilities as attrs (see [§Log economy](#log-economy-brevity-is-a-requirement)) |
 | 3 | **Config warnings** | Warn | no | `deprecated -txid-dedup-* flags in use`, `redis dedup unavailable` | the offending value + fallback |
-| 4 | **Auto-config / adoption** | Info / Warn | no | `auto-config adopted new ShardBits (restart mode)`, `auto-join applied`, `live-resharding: bridging engine installed` | `shard_bits`, `mc_group_id`, `source_mode`, `epoch`, quorum |
+| 4 | **Auto-config / adoption** | Info / Warn | no | `auto-config adopted new ShardBits (restart mode)`, `auto-join applied`, `live-resharding: bridging engine installed` | `shard_bits`, `mc_group_id`, `epoch`, quorum |
 | 5 | **Fatal startup** | Error → exit | no | `configuration error`, `multicast interface not found`, `metrics init failed`, `invalid bind-source` | `error`, offending input |
 | 6 | **Runtime subsystem error** | Error | no | `worker exited with error`, `beacon listener error`, `sender exited with error`, `TCP ingress exited with error` | `error`, subsystem id (`worker`, `iface`, `group`) |
 | 7 | **Protocol / data-plane event** | Debug (Warn on anomaly) | **yes** | `subtree_group_announce: decode error`, `… sender rejected by filter`, `… datagram too short`; gap-detected, NACK-sent, retransmit | `group`, `seq`, `txid`, `frame_type`, `proto`; **rate-limited/sampled** |

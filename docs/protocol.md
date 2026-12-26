@@ -234,17 +234,17 @@ sources are global/ULA `/128`s). Codec: `shard-common/teewire`
 Data-plane groups are `FF0X::B` only. shard-common provides three
 building blocks used by every multicast-aware repo:
 
-### 10.1 Addressing: `shard.Prefix(mode, scope)`
+### 10.1 Addressing: `shard.Prefix(scope)`
 
-| Mode | Site scope (intra-domain) | Global scope (inter-domain)                       |
-| ---- | ------------------------- | ------------------------------------------------- |
-| ASM  | `FF05::B:idx` (default)   | rejected; RFC 8815 deprecates inter-domain ASM    |
+| Scope              | Prefix                                         |
+| ------------------ | ---------------------------------------------- |
+| `site` (intra-domain) | `FF05::B:idx`                               |
+| `global` (inter-domain) | rejected; RFC 8815 deprecates inter-domain ASM |
 
-`SourceMode` and `Scope` (`site`|`global`) are exposed by the `shard`
-package with `String()` / `ParseSourceMode` / `ParseScope` helpers.
-Source modes other than ASM are deprecated and kept only so existing
-callers build. The `(ASM, global)` combination returns an explicit
-RFC 8815 error from `Prefix()`.
+`Scope` (`site`|`global`) is exposed by the `shard` package with
+`String()` / `ParseScope` helpers. Groups are any-source (`FF0X::B`);
+there is no source-mode setting. `Prefix(ScopeGlobal)` returns an
+explicit RFC 8815 error.
 
 ### 10.2 Receiver-side joins: `netjoin.Join`
 
@@ -280,7 +280,7 @@ payload:
 
 | Bit | Constant                        | Meaning                                                                                                            |
 | --- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| 3   | `ShardManifestFlagReserved3`    | Reserved. The encoder never sets it and the decoder clears it; so are bit 0 of a Successor block's flags and bit 0 of a domain descriptor's flags. The constants once named for these bits are deprecated aliases. |
+| 3   | `ShardManifestFlagReserved3`    | Reserved. The encoder never sets it and the decoder clears it; so are bit 0 of a Successor block's flags and bit 0 of a domain descriptor's flags. No constant names their former meaning. |
 | 4   | `ShardManifestFlagSourcesValid` | Trailing payload includes `SourceCount × 16` bytes of publisher source IPv6 addresses (network byte order).        |
 | 5   | `ShardManifestFlagPilotOnly`    | Manifest is exclusively a pilot/assignment broadcast (desired fleet state, not the announcer's own joins). Implies `Authoritative=1`; consumers MUST reject `PilotOnly=1 && Authoritative=0` as malformed. |
 | 6   | `ShardManifestFlagSuccessorValid` | A 24-byte Successor block `(GenerationID, ShardBits, Flags, TransitionEpoch)` follows the sources payload (live re-sharding). Requires `Authoritative=1`; the codec rejects a successor `ShardBits` more than ±1 from the announcer's. |

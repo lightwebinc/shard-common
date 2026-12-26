@@ -3,7 +3,7 @@
 // precedence, divergence telemetry, and Successor-block generation
 // transitions) applies per DomainID, using the same tally machinery as the
 // top-level fields. Domain 0x0 never adopts here: the top-level
-// ShardBits/SourceModeSSM/Successor remain authoritative for the
+// ShardBits/Successor remain authoritative for the
 // transaction plane (BRC-148 §Backward compatibility).
 
 package manifest
@@ -19,11 +19,6 @@ type DomainAdoption struct {
 	// ShardBits is the plane's adopted (or pinned) shard-bit width;
 	// 0 = nothing adopted yet.
 	ShardBits uint8
-
-	// SourceModeSSM is always false: the domain flag bit it was read from
-	// is reserved and ignored.
-	// The data plane uses FF0X::B groups only.
-	SourceModeSSM bool
 
 	// Successor, when non-nil, is the plane's in-flight generation
 	// transition (per-descriptor Successor block under quorum).
@@ -49,7 +44,6 @@ func domainField(id uint8, field string) string {
 func (e *Evaluator) evaluateDomains(snap []*Entry, out *Adopted, now time.Time) {
 	type domTally struct {
 		bits map[uint8]*tallyT
-		ssm  map[bool]*tallyT
 		succ map[successorKey]*tallyT
 	}
 	tallies := map[uint8]*domTally{}
@@ -67,19 +61,16 @@ func (e *Evaluator) evaluateDomains(snap []*Entry, out *Adopted, now time.Time) 
 			if dt == nil {
 				dt = &domTally{
 					bits: map[uint8]*tallyT{},
-					ssm:  map[bool]*tallyT{},
 					succ: map[successorKey]*tallyT{},
 				}
 				tallies[d.DomainID] = dt
 			}
 			bumpUint8(dt.bits, d.ShardBits, en)
-			bumpBool(dt.ssm, false, en) // the domain flag bit is reserved and ignored
 			if d.Successor != nil {
 				bumpSuccessor(dt.succ, successorKey{
 					gen:             d.Successor.GenerationID,
 					shardBits:       d.Successor.ShardBits,
 					transitionEpoch: d.Successor.TransitionEpoch,
-					ssm:             false, // reserved, ignored
 				}, en)
 			}
 		}
@@ -128,13 +119,6 @@ func (e *Evaluator) evaluateDomains(snap []*Entry, out *Adopted, now time.Time) 
 			}
 			da.Divergent = hasMultipleCandidates(dt.bits)
 
-			if v, ok := bestCandidateBool(dt.ssm, e.cfg.Quorum); ok {
-				key := fieldKey{field: domainField(id, "source_mode"), value: boolToUint64(v)}
-				if e.hysteresisElapsed(key, now, dt.ssm[v].exemplar) {
-					da.SourceModeSSM = v
-				}
-			}
-
 			if sv, ok := bestSuccessor(dt.succ, e.cfg.Quorum); ok {
 				if withinOneBit(da.ShardBits, sv.shardBits) {
 					key := fieldKey{field: domainField(id, "successor"), value: successorHash(sv)}
@@ -143,7 +127,6 @@ func (e *Evaluator) evaluateDomains(snap []*Entry, out *Adopted, now time.Time) 
 							da.Successor = &SuccessorView{
 								GenerationID:          sv.gen,
 								ShardBits:             sv.shardBits,
-								SourceModeSSM:         sv.ssm,
 								TransitionEpoch:       sv.transitionEpoch,
 								FirstObservedQuorumAt: now,
 							}

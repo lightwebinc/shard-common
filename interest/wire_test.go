@@ -510,10 +510,8 @@ func TestDeliveryForms(t *testing.T) {
 		{Kind: DeliverUnicast, Encoding: EncodeRecords, Addr: netip.MustParseAddr("2001:db8::7"), Port: 9171},
 		{Kind: DeliverMulticast, Encoding: EncodeFrames, Addr: netip.MustParseAddr("ff05::1:2"), Port: 9001},
 		{Kind: DeliverMulticast, Encoding: EncodeFrames, Addr: netip.MustParseAddr("239.1.2.3"), Port: 9001},
-		{Kind: DeliverMulticastSSM, Encoding: EncodeFrames, Addr: netip.MustParseAddr("ff35::1:2"), Port: 9001, Source: netip.MustParseAddr("2001:db8::1")},
-		{Kind: DeliverMulticastSSM, Encoding: EncodeFrames, Addr: netip.MustParseAddr("232.1.2.3"), Port: 9001, Source: netip.MustParseAddr("192.0.2.1")},
 	}
-	wantLen := []int{10, 22, 22, 10, 38, 14}
+	wantLen := []int{10, 22, 22, 10}
 	for i, c := range cases {
 		v, err := c.AppendValue(nil)
 		if err != nil {
@@ -539,8 +537,7 @@ func TestDeliveryForms(t *testing.T) {
 	bad := []Delivery{
 		{Kind: DeliverUnicast, Addr: netip.MustParseAddr("ff05::1")},
 		{Kind: DeliverMulticast, Addr: netip.MustParseAddr("2001:db8::1")},
-		{Kind: DeliverMulticastSSM, Addr: netip.MustParseAddr("ff35::1")},
-		{Kind: DeliverMulticastSSM, Addr: netip.MustParseAddr("ff35::1"), Source: netip.MustParseAddr("192.0.2.1")},
+		{Kind: 3, Addr: netip.MustParseAddr("ff05::1")}, // reserved kind
 		{Kind: 9, Addr: netip.MustParseAddr("2001:db8::1")},
 		{Kind: DeliverUnicast},
 	}

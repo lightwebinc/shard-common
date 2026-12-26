@@ -198,15 +198,15 @@ func TestOversizedDatagramIsNotRead(t *testing.T) {
 // IPv6-mapped form is the IPv4 address.
 func TestDeliveryMappedAddresses(t *testing.T) {
 	d := Delivery{
-		Kind: DeliverMulticastSSM, Encoding: EncodeFrames, Port: 9000,
-		Addr: netip.MustParseAddr("::ffff:233.252.0.1"), Source: netip.MustParseAddr("192.0.2.1"),
+		Kind: DeliverMulticast, Encoding: EncodeFrames, Port: 9000,
+		Addr: netip.MustParseAddr("::ffff:233.252.0.1"),
 	}
 	v, err := d.AppendValue(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := ParseDelivery(v)
-	if err != nil || got.Addr != netip.MustParseAddr("233.252.0.1") || got.Source != d.Source {
+	if err != nil || got.Addr != netip.MustParseAddr("233.252.0.1") {
 		t.Fatalf("%+v %v", got, err)
 	}
 	u := Delivery{Kind: DeliverUnicast, Encoding: EncodeRecords, Addr: netip.MustParseAddr("::ffff:0.0.0.0"), Port: 1}

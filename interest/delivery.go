@@ -12,8 +12,10 @@ const (
 	DeliverUnicast byte = 1
 	// DeliverMulticast: to a group, from any source.
 	DeliverMulticast byte = 2
-	// DeliverMulticastSSM: to a group, from one source.
-	DeliverMulticastSSM byte = 3
+	// Kind 3 is reserved. It once named source-specific multicast, which
+	// the data plane does not use (FF0X::B groups only). It is never
+	// sent, a delivery of kind 3 is refused as an unknown kind, and the
+	// value is not to be reused.
 )
 
 // Delivery encodings.
@@ -32,27 +34,24 @@ const (
 // [Deliverer].
 //
 //	Offset  Size   Field
-//	  0       1    Kind      1 unicast, 2 multicast, 3 source-specific multicast
+//	  0       1    Kind      1 unicast, 2 multicast (3 reserved)
 //	  1       1    Encoding  1 delivery records on TCP, 2 frames on UDP
 //	  2       1    Family    4 or 6
 //	  3       1    reserved
 //	  4       2    Port
 //	  6    4 or 16 Address   the host, or the group
-//	  …    4 or 16 Source    Kind 3 only, same family
 type Delivery struct {
 	Kind     byte
 	Encoding byte
 	Addr     netip.Addr
 	Port     uint16
-	// Source is the sender of a source-specific group. Invalid otherwise.
-	Source netip.Addr
 }
 
 // Validate checks that the fields agree with one another. Addresses are
 // checked as they are encoded: an IPv4-mapped IPv6 address is the IPv4
 // address.
 func (d *Delivery) Validate() error {
-	addr, src := d.Addr.Unmap(), d.Source.Unmap()
+	addr := d.Addr.Unmap()
 	if !addr.IsValid() {
 		return fmt.Errorf("interest: delivery without an address")
 	}
@@ -61,22 +60,9 @@ func (d *Delivery) Validate() error {
 		if addr.IsMulticast() || addr.IsUnspecified() {
 			return fmt.Errorf("interest: unicast delivery to %s", addr)
 		}
-		if src.IsValid() {
-			return fmt.Errorf("interest: unicast delivery names a source")
-		}
 	case DeliverMulticast:
 		if !addr.IsMulticast() {
 			return fmt.Errorf("interest: multicast delivery to %s, which is not a group", addr)
-		}
-		if src.IsValid() {
-			return fmt.Errorf("interest: any-source delivery names a source")
-		}
-	case DeliverMulticastSSM:
-		if !addr.IsMulticast() {
-			return fmt.Errorf("interest: multicast delivery to %s, which is not a group", addr)
-		}
-		if !src.IsValid() || src.IsMulticast() || src.Is4() != addr.Is4() {
-			return fmt.Errorf("interest: source-specific delivery needs a unicast source of the group's family")
 		}
 	default:
 		return fmt.Errorf("interest: delivery kind %d", d.Kind)
@@ -97,9 +83,6 @@ func (d *Delivery) AppendValue(dst []byte) ([]byte, error) {
 	dst = append(dst, d.Kind, d.Encoding, family, 0)
 	dst = binary.BigEndian.AppendUint16(dst, d.Port)
 	dst = append(dst, addr.AsSlice()...)
-	if d.Kind == DeliverMulticastSSM {
-		dst = append(dst, d.Source.Unmap().AsSlice()...)
-	}
 	return dst, nil
 }
 
@@ -135,13 +118,6 @@ func parseDelivery(v []byte) (*Delivery, []byte, error) {
 	}
 	d.Addr, _ = netip.AddrFromSlice(p[:alen])
 	p = p[alen:]
-	if d.Kind == DeliverMulticastSSM {
-		if len(p) < alen {
-			return nil, nil, fmt.Errorf("%w: delivery source truncated", ErrMalformed)
-		}
-		d.Source, _ = netip.AddrFromSlice(p[:alen])
-		p = p[alen:]
-	}
 	if err := d.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrMalformed, err)
 	}

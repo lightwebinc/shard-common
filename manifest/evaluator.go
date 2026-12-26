@@ -16,11 +16,6 @@ type Adopted struct {
 	// hysteresis has elapsed.
 	ShardBits uint8
 
-	// SourceModeSSM is false unless an operator pins it: announcers'
-	// source-mode bits are reserved and ignored on read.
-	// The data plane uses FF0X::B groups only.
-	SourceModeSSM bool
-
 	// PilotGroups is the union of Flags.GroupsValid payloads from the
 	// currently-valid authoritative PilotOnly manifests; it is not gated
 	// by quorum or hysteresis. Used by listeners with auto-join enabled
@@ -53,7 +48,7 @@ type Adopted struct {
 
 	// Domains is the per-plane adopted view (BRC-148), keyed by DomainID.
 	// Domain 0x0 never appears here; it stays governed by the top-level
-	// ShardBits/SourceModeSSM/Successor fields. Nil when no plane
+	// ShardBits/Successor fields. Nil when no plane
 	// descriptors, pins, or previously-adopted planes exist.
 	Domains map[uint8]DomainAdoption
 }
@@ -64,7 +59,6 @@ type Adopted struct {
 type SuccessorView struct {
 	GenerationID    [16]byte
 	ShardBits       uint8
-	SourceModeSSM   bool
 	TransitionEpoch uint32
 
 	// FirstObservedQuorumAt is the local time the Successor first
@@ -75,13 +69,10 @@ type SuccessorView struct {
 }
 
 // Pin captures operator-pinned values that MUST NOT be overridden by
-// adoption. Zero-valued fields are not pinned. Use [WithShardBitsPin]
-// and [WithSourceModePin] to construct pins inline.
+// adoption. Zero-valued fields are not pinned.
 type Pin struct {
-	ShardBits        uint8 // 0 ⇒ not pinned
-	HasShardBitsPin  bool
-	SourceModeSSM    bool // meaningful only when HasSourceModePin
-	HasSourceModePin bool
+	ShardBits       uint8 // 0 ⇒ not pinned
+	HasShardBitsPin bool
 
 	// DomainShardBits pins a plane's shard-bit width per DomainID
 	// (BRC-148). A pinned domain never adopts from descriptors; announcer
@@ -151,7 +142,7 @@ func (e *Evaluator) now() time.Time {
 
 // Evaluate computes the adopted view from snap. Pinned fields short-
 // circuit quorum evaluation. The Successor block is treated as a unit;
-// quorum is computed on the tuple (GenerationID, ShardBits, SourceModeSSM,
+// quorum is computed on the tuple (GenerationID, ShardBits,
 // TransitionEpoch).
 //
 // Successive calls are stateful: hysteresis timers carry over, and the
@@ -166,7 +157,6 @@ func (e *Evaluator) Evaluate(snap []*Entry) Adopted {
 
 	// Count authoritative announcers per (field, value).
 	shardBitsT := map[uint8]*tallyT{}
-	sourceModeT := map[bool]*tallyT{}
 	successorT := map[successorKey]*tallyT{}
 	pilotGroups := map[uint16]struct{}{}
 	allSources := map[netip.Addr]struct{}{}
@@ -182,7 +172,6 @@ func (e *Evaluator) Evaluate(snap []*Entry) Adopted {
 		out.PilotsKnown++
 
 		bumpUint8(shardBitsT, en.ShardBits, en)
-		bumpBool(sourceModeT, en.SourceModeSSM(), en)
 
 		// Pilot-only manifests contribute groups; non-pilot
 		// authoritative manifests do not (their groups are a self-
@@ -200,7 +189,6 @@ func (e *Evaluator) Evaluate(snap []*Entry) Adopted {
 				gen:             en.Successor.GenerationID,
 				shardBits:       en.Successor.ShardBits,
 				transitionEpoch: en.Successor.TransitionEpoch,
-				ssm:             false, // the successor flag bit is reserved and ignored
 			}
 			bumpSuccessor(successorT, sv, en)
 		}
@@ -245,30 +233,6 @@ func (e *Evaluator) Evaluate(snap []*Entry) Adopted {
 		}
 	}
 
-	// SourceModeSSM adoption.
-	if e.cfg.Pin.HasSourceModePin {
-		out.SourceModeSSM = e.cfg.Pin.SourceModeSSM
-		out.QuorumMet["source_mode"] = true
-		if hasNonPinDisagreementBool(sourceModeT, e.cfg.Pin.SourceModeSSM) {
-			out.DivergenceFields = append(out.DivergenceFields, "source_mode")
-		}
-	} else if v, ok := bestCandidateBool(sourceModeT, e.cfg.Quorum); ok {
-		out.QuorumMet["source_mode"] = true
-		key := fieldKey{field: "source_mode", value: boolToUint64(v)}
-		if e.hysteresisElapsed(key, now, sourceModeT[v].exemplar) {
-			out.SourceModeSSM = v
-			e.adopted.SourceModeSSM = v
-		} else {
-			out.SourceModeSSM = e.adopted.SourceModeSSM
-		}
-		if hasMultipleCandidatesBool(sourceModeT) {
-			out.DivergenceFields = append(out.DivergenceFields, "source_mode")
-		}
-	} else {
-		out.SourceModeSSM = e.adopted.SourceModeSSM
-		out.QuorumMet["source_mode"] = false
-	}
-
 	// Successor adoption (unit candidate). Hysteresis timer keyed by
 	// the tuple so a new Successor restarts the timer.
 	if sv, ok := bestSuccessor(successorT, e.cfg.Quorum); ok {
@@ -281,7 +245,6 @@ func (e *Evaluator) Evaluate(snap []*Entry) Adopted {
 					e.adopted.Successor = &SuccessorView{
 						GenerationID:          sv.gen,
 						ShardBits:             sv.shardBits,
-						SourceModeSSM:         sv.ssm,
 						TransitionEpoch:       sv.transitionEpoch,
 						FirstObservedQuorumAt: now,
 					}
@@ -339,7 +302,6 @@ type successorKey struct {
 	gen             [16]byte
 	shardBits       uint8
 	transitionEpoch uint32
-	ssm             bool
 }
 
 func successorHash(sk successorKey) uint64 {
@@ -352,25 +314,10 @@ func successorHash(sk successorKey) uint64 {
 	}
 	h = h*131 + uint64(sk.shardBits)
 	h = h*131 + uint64(sk.transitionEpoch)
-	if sk.ssm {
-		h = h*131 + 1
-	}
 	return h
 }
 
 func bumpUint8(m map[uint8]*tallyT, v uint8, e *Entry) {
-	t, ok := m[v]
-	if !ok {
-		t = &tallyT{}
-		m[v] = t
-	}
-	t.count++
-	if t.exemplar == nil {
-		t.exemplar = e
-	}
-}
-
-func bumpBool(m map[bool]*tallyT, v bool, e *Entry) {
 	t, ok := m[v]
 	if !ok {
 		t = &tallyT{}
@@ -414,21 +361,6 @@ func bestCandidate(m map[uint8]*tallyT, quorum int) (uint8, bool) {
 	return best, true
 }
 
-func bestCandidateBool(m map[bool]*tallyT, quorum int) (bool, bool) {
-	var best bool
-	bestCount := 0
-	for v, t := range m {
-		if t.count > bestCount {
-			best = v
-			bestCount = t.count
-		}
-	}
-	if bestCount < quorum {
-		return false, false
-	}
-	return best, true
-}
-
 func bestSuccessor(m map[successorKey]*tallyT, quorum int) (successorKey, bool) {
 	var best successorKey
 	bestCount := 0
@@ -445,20 +377,8 @@ func bestSuccessor(m map[successorKey]*tallyT, quorum int) (successorKey, bool) 
 }
 
 func hasMultipleCandidates(m map[uint8]*tallyT) bool { return len(m) > 1 }
-func hasMultipleCandidatesBool(m map[bool]*tallyT) bool {
-	return len(m) > 1
-}
 
 func hasNonPinDisagreement(m map[uint8]*tallyT, pin uint8) bool {
-	for v := range m {
-		if v != pin {
-			return true
-		}
-	}
-	return false
-}
-
-func hasNonPinDisagreementBool(m map[bool]*tallyT, pin bool) bool {
 	for v := range m {
 		if v != pin {
 			return true
@@ -483,13 +403,6 @@ func sortUint16s(m map[uint16]struct{}) []uint16 {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
-}
-
-func boolToUint64(b bool) uint64 {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 // withinOneBit duplicates the helper from the frame package so the

@@ -37,9 +37,10 @@ by `shard-proxy`, `shard-listener`, `retry-endpoint`, `subtx-generator`,
 | `interest` | Topic interest (BRC-223; wire versions 0 and 1, not frozen): a consumer tells its multicast delivery edge, hop by hop through any relays, which overlay topics it wants now. `Receiver` and `Client` do no I/O and read no clock; `ServeReceiver` and `RunClient` bind them to UDP. Version 1 adds a signature on each message and a proof per topic, checked by an `Authorizer` the hop supplies (no cryptography in this package), and evidence of the hosts that want a topic (`ExtEvidence`, reported to `OnEvidence`). Interest stops at the edge. See the package godoc. |
 | `tracing`  | Opt-in OpenTelemetry tracer for control-plane flows. `Init` returns a **no-op tracer when sampling ≤ 0 or no OTLP endpoint** (zero cost); otherwise an OTLP/gRPC exporter mirroring the metrics OTLP path. MUST NOT be wired into the packet hot path. |
 
-Data-plane groups are `FF0X::B` only. The `shard` package's `Prefix(mode,
-scope)` yields `FF05` for site scope and rejects ASM at global scope per
-RFC 8815; its source-mode values other than ASM are deprecated.
+Data-plane groups are `FF0X::B` only. The `shard` package's `Prefix(scope)`
+yields `FF05` for site scope and rejects global scope per RFC 8815. In
+`interest`, BRC-223 delivery kind 3 (once source-specific multicast) is
+reserved: never sent, refused on read.
 
 The `frame.ShardManifest` codec implements BRC-139's live-resharding and
 BRC-148 domain extensions. Bit 3 of the manifest flags, bit 0 of a

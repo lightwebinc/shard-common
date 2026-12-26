@@ -1,6 +1,6 @@
 // Package manifest implements the BRC-139 shard-manifest consumer profile:
 // a TTL-bounded registry of received manifests, a quorum + hysteresis
-// evaluator that produces an adopted view of (ShardBits, SourceMode,
+// evaluator that produces an adopted view of (ShardBits,
 // Successor) fields, and a deduplicated source-set view.
 //
 // The package is transport-agnostic: callers feed decoded
@@ -53,14 +53,6 @@ type Entry struct {
 // announcer.
 func (e *Entry) Authoritative() bool {
 	return e.Flags&frame.ShardManifestFlagAuthoritative != 0
-}
-
-// SourceModeSSM is always false: the flag bit it read is reserved
-// ([frame.ShardManifestFlagReserved3]) and ignored, as the data plane uses
-// FF0X::B groups only.
-// It is kept so existing callers build.
-func (*Entry) SourceModeSSM() bool {
-	return false
 }
 
 // PilotOnly reports whether the announcer is a pilot/assignment-only

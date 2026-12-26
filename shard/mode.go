@@ -2,49 +2,9 @@ package shard
 
 import "fmt"
 
-// SourceMode selects the multicast addressing model. The data plane uses
-// FF0X::B groups only ([SourceModeASM]); [SourceModeSSM] is deprecated and
-// kept so existing callers build. [ScopeGlobal] with [SourceModeASM] is
-// rejected by [Prefix].
-type SourceMode uint8
-
-const (
-	// SourceModeASM is any-source multicast: receivers join (*, G) and
-	// the network forwards from any source. Requires PIM-SM with an RP
-	// in the fabric.
-	SourceModeASM SourceMode = iota
-
-	// SourceModeSSM is ruled out (FF0X::B only). It is kept
-	// so existing callers build; new code must not use it.
-	SourceModeSSM
-)
-
-// String returns a stable lowercase label used in config and metrics.
-func (m SourceMode) String() string {
-	switch m {
-	case SourceModeASM:
-		return "asm"
-	case SourceModeSSM:
-		return "ssm"
-	default:
-		return fmt.Sprintf("sourcemode(%d)", uint8(m))
-	}
-}
-
-// ParseSourceMode parses "asm" or "ssm" (case-insensitive).
-func ParseSourceMode(s string) (SourceMode, error) {
-	switch s {
-	case "asm", "ASM":
-		return SourceModeASM, nil
-	case "ssm", "SSM":
-		return SourceModeSSM, nil
-	default:
-		return 0, fmt.Errorf("shard: unknown sourceMode %q (want asm|ssm)", s)
-	}
-}
-
-// Scope selects the IPv6 multicast scope. Site scope keeps traffic within
-// one administrative domain; global scope crosses domain boundaries.
+// Scope selects the IPv6 multicast scope. The data plane uses FF0X::B
+// any-source groups only; site scope keeps traffic within one
+// administrative domain.
 type Scope uint8
 
 const (
@@ -52,7 +12,8 @@ const (
 	ScopeSite Scope = iota
 
 	// ScopeGlobal is inter-domain (IPv6 multicast scope nibble 0xE).
-	// ASM is not permitted at global scope (RFC 8815).
+	// Any-source multicast is not permitted at global scope (RFC 8815),
+	// so [Prefix] refuses it.
 	ScopeGlobal
 )
 
@@ -81,25 +42,18 @@ func ParseScope(s string) (Scope, error) {
 }
 
 // Prefix returns the IPv6 multicast prefix (upper 16 bits) for the given
-// addressing mode and scope, suitable for passing as the mcPrefix argument
-// to [New] or [GroupAddr].
+// scope, suitable for passing as the mcPrefix argument to [New] or
+// [GroupAddr].
 //
-//	(ASM,  site)   → 0xFF05
-//	(ASM,  global) → unsupported (RFC 8815 deprecates inter-domain ASM)
-//
-// An error is returned for (ASM, global). The deprecated [SourceModeSSM]
-// combinations still return their prefixes for existing callers only.
-func Prefix(mode SourceMode, scope Scope) (uint16, error) {
-	switch {
-	case mode == SourceModeASM && scope == ScopeSite:
+//	site   → 0xFF05
+//	global → unsupported (RFC 8815 deprecates inter-domain ASM)
+func Prefix(scope Scope) (uint16, error) {
+	switch scope {
+	case ScopeSite:
 		return 0xFF05, nil
-	case mode == SourceModeSSM && scope == ScopeSite:
-		return 0xFF35, nil
-	case mode == SourceModeSSM && scope == ScopeGlobal:
-		return 0xFF3E, nil
-	case mode == SourceModeASM && scope == ScopeGlobal:
+	case ScopeGlobal:
 		return 0, fmt.Errorf("shard: ASM at global scope is deprecated by RFC 8815; inter-domain delivery is not supported")
 	default:
-		return 0, fmt.Errorf("shard: unsupported (mode=%s, scope=%s) combination", mode, scope)
+		return 0, fmt.Errorf("shard: unsupported scope %s", scope)
 	}
 }

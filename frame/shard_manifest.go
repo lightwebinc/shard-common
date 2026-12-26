@@ -26,11 +26,6 @@ const (
 	// [DecodeShardManifest] clears it, so a peer that sets it is ignored.
 	ShardManifestFlagReserved3 byte = 1 << 3
 
-	// ShardManifestFlagSourceModeSSM is the old name of
-	// [ShardManifestFlagReserved3], kept so existing callers build. It is
-	// never set on the wire and always reads as clear.
-	ShardManifestFlagSourceModeSSM = ShardManifestFlagReserved3
-
 	// ShardManifestFlagSourcesValid indicates the trailing payload includes
 	// SourceCount × 16 bytes of publisher source IPv6 addresses after the
 	// groups payload. Consumers union the source set across all
@@ -81,11 +76,6 @@ const (
 	// SuccessorFlagReserved0 is reserved, as [ShardManifestFlagReserved3]
 	// is for the incoming generation: never set on send, cleared on read.
 	SuccessorFlagReserved0 byte = 1 << 0
-
-	// SuccessorFlagSourceModeSSM is the old name of [SuccessorFlagReserved0],
-	// kept so existing callers build. It is never set and always reads as
-	// clear.
-	SuccessorFlagSourceModeSSM = SuccessorFlagReserved0
 )
 
 // Reserved flag bits: cleared before a manifest is encoded and after it is
@@ -161,9 +151,6 @@ const (
 	// DomainFlagReserved0 is reserved, as [ShardManifestFlagReserved3] is
 	// for a plane: never set on send, cleared on read.
 	DomainFlagReserved0 byte = 1 << 0
-	// DomainFlagSourceModeSSM is the old name of [DomainFlagReserved0], kept so
-	// existing callers build. It is never set and always reads as clear.
-	DomainFlagSourceModeSSM = DomainFlagReserved0
 	// DomainFlagSuccessorValid indicates a 24-byte Successor block follows
 	// this descriptor's core.
 	DomainFlagSuccessorValid byte = 1 << 1

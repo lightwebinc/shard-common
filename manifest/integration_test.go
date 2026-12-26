@@ -259,9 +259,6 @@ func TestIntegration_SuccessorPipelineAdopts(t *testing.T) {
 	if adopted.Successor.ShardBits != 9 {
 		t.Errorf("Successor.ShardBits = %d, want 9", adopted.Successor.ShardBits)
 	}
-	if adopted.Successor.SourceModeSSM { // the reserved successor bit is ignored on read
-		t.Errorf("Successor.SourceModeSSM = true, want false")
-	}
 	if adopted.Successor.TransitionEpoch != successorEpoch {
 		t.Errorf("Successor.TransitionEpoch = %d, want %d", adopted.Successor.TransitionEpoch, successorEpoch)
 	}
