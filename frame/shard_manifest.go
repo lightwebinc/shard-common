@@ -22,9 +22,9 @@ const (
 	ShardManifestFlagShutdown byte = 1 << 2
 
 	// ShardManifestFlagSourceModeSSM declares the data plane uses
-	// Source-Specific Multicast (FF3x::/32 per RFC 4607). Auto-configuration
-	// consumers MUST use the SSM prefix when computing data-plane group
-	// addresses derived from this manifest.
+	// source-specific operation (RFC 4607 (S,G) joins) on the FF0X::B
+	// block. Groups keep the FF0X prefix from shard.Prefix; consumers MUST
+	// join (S,G) using the manifest's sources.
 	ShardManifestFlagSourceModeSSM byte = 1 << 3
 
 	// ShardManifestFlagSourcesValid indicates the trailing payload includes
@@ -142,8 +142,8 @@ const (
 
 // DomainDescriptor flag bits ([DomainDescriptor.Flags]).
 const (
-	// DomainFlagSourceModeSSM declares this plane's data plane uses SSM
-	// (FF3x addressing).
+	// DomainFlagSourceModeSSM declares this plane's data plane uses
+	// source-specific operation ((S,G) joins on FF0X::B).
 	DomainFlagSourceModeSSM byte = 1 << 0
 	// DomainFlagSuccessorValid indicates a 24-byte Successor block follows
 	// this descriptor's core.

@@ -85,8 +85,8 @@ func TestPrefix(t *testing.T) {
 		hasErr bool
 	}{
 		{SourceModeASM, ScopeSite, 0xFF05, false},
-		{SourceModeSSM, ScopeSite, 0xFF35, false},
-		{SourceModeSSM, ScopeGlobal, 0xFF3E, false},
+		{SourceModeSSM, ScopeSite, 0xFF05, false},
+		{SourceModeSSM, ScopeGlobal, 0xFF0E, false},
 		{SourceModeASM, ScopeGlobal, 0, true}, // RFC 8815 deprecation
 	}
 	for _, tc := range cases {

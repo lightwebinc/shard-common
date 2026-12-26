@@ -16,7 +16,8 @@ const (
 
 	// SourceModeSSM is source-specific multicast (RFC 4607): receivers
 	// join (S, G) and the network forwards only from S. Requires
-	// PIM-SSM in the fabric and MLDv2 on the L2 segment.
+	// PIM-SSM in the fabric (with the FF0X::B block in the router's SSM
+	// range, RFC 4604 s2) and MLDv2 on the L2 segment.
 	SourceModeSSM
 )
 
@@ -87,8 +88,15 @@ func ParseScope(s string) (Scope, error) {
 //
 //	(ASM,  site)   → 0xFF05
 //	(ASM,  global) → unsupported (RFC 8815 deprecates inter-domain ASM)
-//	(SSM,  site)   → 0xFF35
-//	(SSM,  global) → 0xFF3E
+//	(SSM,  site)   → 0xFF05
+//	(SSM,  global) → 0xFF0E
+//
+// Fabric groups always sit in the IANA-registered block FF0X::B:idx.
+// SSM does not change the prefix: RFC 3307 s4.1 requires IANA-assigned
+// group IDs to use P=0, T=0, and RFC 4607 s1 calls FF3x::0000:0000 to
+// FF3x::3FFF:FFFF invalid, so FF3x::B is never used. Source-specific
+// operation on FF0X::B is a router policy (RFC 4604 s2 lets routers apply
+// SSM semantics outside the IANA SSM range).
 //
 // An error is returned for (ASM, global). All other combinations are
 // supported.
@@ -97,9 +105,9 @@ func Prefix(mode SourceMode, scope Scope) (uint16, error) {
 	case mode == SourceModeASM && scope == ScopeSite:
 		return 0xFF05, nil
 	case mode == SourceModeSSM && scope == ScopeSite:
-		return 0xFF35, nil
+		return 0xFF05, nil
 	case mode == SourceModeSSM && scope == ScopeGlobal:
-		return 0xFF3E, nil
+		return 0xFF0E, nil
 	case mode == SourceModeASM && scope == ScopeGlobal:
 		return 0, fmt.Errorf("shard: ASM at global scope is deprecated by RFC 8815; use SSM for inter-domain delivery")
 	default:

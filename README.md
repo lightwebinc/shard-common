@@ -39,8 +39,9 @@ by `shard-proxy`, `shard-listener`, `retry-endpoint`, `subtx-generator`,
 
 The `shard` package also exposes the SSM addressing helpers: `SourceMode`
 (asm|ssm), `Scope` (site|global), and `Prefix(mode, scope)` which yields
-`FF05` (ASM site), `FF35` (SSM site), `FF3E` (SSM global) and rejects ASM
-at global scope per RFC 8815.
+`FF05` (site) or `FF0E` (SSM global) for the registered FF0X::B block and
+rejects ASM at global scope per RFC 8815. SSM is (S,G) operation on FF0X::B;
+FF3x::B is invalid (RFC 3307 s4.1, RFC 4607 s1).
 
 The `frame.ShardManifest` codec implements BRC-139's SSM,
 live-resharding, and BRC-148 domain extensions: `ShardManifestFlagSourceModeSSM`

@@ -117,7 +117,7 @@ func TestPlaneEngineConsistentHashSplit(t *testing.T) {
 }
 
 func TestPlaneEngineAddrAndGroups(t *testing.T) {
-	p, err := NewPlane(0xFF3E, DefaultGroupID, 4, DomainBEEF)
+	p, err := NewPlane(0xFF0E, DefaultGroupID, 4, DomainBEEF)
 	if err != nil {
 		t.Fatalf("NewPlane: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestPlaneEngineAddrAndGroups(t *testing.T) {
 
 	addr := p.Addr(uint32(groups[3]), 9001)
 	ip := addr.IP
-	if binary.BigEndian.Uint16(ip[0:2]) != 0xFF3E ||
+	if binary.BigEndian.Uint16(ip[0:2]) != 0xFF0E ||
 		binary.BigEndian.Uint16(ip[12:14]) != DefaultGroupID ||
 		binary.BigEndian.Uint16(ip[14:16]) != 0x1003 {
 		t.Fatalf("Addr bytes wrong: %v", ip)
@@ -143,7 +143,7 @@ func TestPlaneZeroBits(t *testing.T) {
 	if err := ValidatePlane(DomainBEEF, 0); err != nil {
 		t.Fatalf("ValidatePlane(BEEF, 0): %v", err)
 	}
-	pe, err := NewPlane(0xFF35, 11, 0, DomainBEEF)
+	pe, err := NewPlane(0xFF05, 11, 0, DomainBEEF)
 	if err != nil {
 		t.Fatalf("NewPlane bits=0: %v", err)
 	}

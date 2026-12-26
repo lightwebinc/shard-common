@@ -69,7 +69,7 @@ func TestJoinSSM_Loopback(t *testing.T) {
 	t.Parallel()
 	fd := openUDP6(t)
 	ifIdx := loopbackIndex(t)
-	grp := netip.MustParseAddr("ff35::b:abcd")
+	grp := netip.MustParseAddr("ff05::b:abcd")
 	sources := []netip.Addr{
 		netip.MustParseAddr("::1"),
 		netip.MustParseAddr("fd00::1"),
@@ -92,7 +92,7 @@ func TestJoin_RejectsIPv4Group(t *testing.T) {
 
 func TestJoin_RejectsIPv4Source(t *testing.T) {
 	t.Parallel()
-	grp := netip.MustParseAddr("ff35::b:abcd")
+	grp := netip.MustParseAddr("ff05::b:abcd")
 	srcs := []netip.Addr{netip.MustParseAddr("10.0.0.1")}
 	if err := Join(-1, 1, grp, srcs); err == nil {
 		t.Fatal("Join with IPv4 source returned nil, want error")
