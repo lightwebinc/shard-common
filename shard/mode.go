@@ -14,7 +14,7 @@ const (
 	// in the fabric.
 	SourceModeASM SourceMode = iota
 
-	// Deprecated: SourceModeSSM is ruled out (FF0X::B only). It is kept
+	// SourceModeSSM is ruled out (FF0X::B only). It is kept
 	// so existing callers build; new code must not use it.
 	SourceModeSSM
 )

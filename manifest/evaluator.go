@@ -18,8 +18,7 @@ type Adopted struct {
 
 	// SourceModeSSM is false unless an operator pins it: announcers'
 	// source-mode bits are reserved and ignored on read.
-	//
-	// Deprecated: the data plane uses FF0X::B groups only.
+	// The data plane uses FF0X::B groups only.
 	SourceModeSSM bool
 
 	// PilotGroups is the union of Flags.GroupsValid payloads from the

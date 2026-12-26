@@ -275,7 +275,7 @@ func makeSrc(b byte) [16]byte {
 
 func TestShardManifest_RoundTrip_WithSources(t *testing.T) {
 	m := makeShardManifest()
-	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagSourceModeSSM
+	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagReserved3
 	m.Sources = [][16]byte{makeSrc(0x01), makeSrc(0x02), makeSrc(0x03)}
 
 	buf := make([]byte, ShardManifestSize(m))
@@ -419,7 +419,7 @@ func recomputeCRC(buf []byte) {
 func makeSuccessor() *SuccessorBlock {
 	s := &SuccessorBlock{
 		ShardBits:       5,
-		Flags:           SuccessorFlagSourceModeSSM,
+		Flags:           SuccessorFlagReserved0,
 		TransitionEpoch: 1746900000,
 	}
 	for i := range s.GenerationID {
@@ -468,7 +468,7 @@ func TestShardManifest_RoundTrip_WithSuccessor(t *testing.T) {
 func TestShardManifest_RoundTrip_WithSuccessorAndSources(t *testing.T) {
 	// Successor block sits after sources; verify both decode correctly.
 	m := makeShardManifest()
-	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagSourceModeSSM | ShardManifestFlagSuccessorValid
+	m.Flags |= ShardManifestFlagSourcesValid | ShardManifestFlagReserved3 | ShardManifestFlagSuccessorValid
 	m.Sources = [][16]byte{makeSrc(0x10), makeSrc(0x11)}
 	m.Successor = makeSuccessor()
 

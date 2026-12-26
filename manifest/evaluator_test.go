@@ -243,7 +243,7 @@ func TestEvaluator_SuccessorAdoption(t *testing.T) {
 		m.Flags |= frame.ShardManifestFlagSuccessorValid
 		m.Successor = &frame.SuccessorBlock{
 			ShardBits:       9,
-			Flags:           frame.SuccessorFlagSourceModeSSM,
+			Flags:           frame.SuccessorFlagReserved0,
 			TransitionEpoch: uint32(now.Add(600 * time.Second).Unix()),
 		}
 		copy(m.Successor.GenerationID[:], []byte("successor-gen-id"))

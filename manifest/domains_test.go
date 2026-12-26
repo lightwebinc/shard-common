@@ -13,7 +13,7 @@ func beefDescriptor(bits uint8) frame.DomainDescriptor {
 		DomainID:  0x1,
 		ShardBits: bits,
 		SlotSpan:  1,
-		Flags:     frame.DomainFlagSourceModeSSM | frame.DomainFlagActive,
+		Flags:     frame.DomainFlagReserved0 | frame.DomainFlagActive,
 	}
 }
 
@@ -153,7 +153,7 @@ func TestDomainSuccessorAdoption(t *testing.T) {
 	d.Flags |= frame.DomainFlagSuccessorValid
 	d.Successor = &frame.SuccessorBlock{
 		ShardBits:       13,
-		Flags:           frame.SuccessorFlagSourceModeSSM,
+		Flags:           frame.SuccessorFlagReserved0,
 		TransitionEpoch: 1_700_000_000,
 	}
 	for i := range d.Successor.GenerationID {

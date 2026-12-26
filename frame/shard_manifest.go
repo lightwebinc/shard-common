@@ -26,7 +26,7 @@ const (
 	// [DecodeShardManifest] clears it, so a peer that sets it is ignored.
 	ShardManifestFlagReserved3 byte = 1 << 3
 
-	// Deprecated: ShardManifestFlagSourceModeSSM is
+	// ShardManifestFlagSourceModeSSM is the old name of
 	// [ShardManifestFlagReserved3], kept so existing callers build. It is
 	// never set on the wire and always reads as clear.
 	ShardManifestFlagSourceModeSSM = ShardManifestFlagReserved3
@@ -82,7 +82,7 @@ const (
 	// is for the incoming generation: never set on send, cleared on read.
 	SuccessorFlagReserved0 byte = 1 << 0
 
-	// Deprecated: SuccessorFlagSourceModeSSM is [SuccessorFlagReserved0],
+	// SuccessorFlagSourceModeSSM is the old name of [SuccessorFlagReserved0],
 	// kept so existing callers build. It is never set and always reads as
 	// clear.
 	SuccessorFlagSourceModeSSM = SuccessorFlagReserved0
@@ -161,7 +161,7 @@ const (
 	// DomainFlagReserved0 is reserved, as [ShardManifestFlagReserved3] is
 	// for a plane: never set on send, cleared on read.
 	DomainFlagReserved0 byte = 1 << 0
-	// Deprecated: DomainFlagSourceModeSSM is [DomainFlagReserved0], kept so
+	// DomainFlagSourceModeSSM is the old name of [DomainFlagReserved0], kept so
 	// existing callers build. It is never set and always reads as clear.
 	DomainFlagSourceModeSSM = DomainFlagReserved0
 	// DomainFlagSuccessorValid indicates a 24-byte Successor block follows

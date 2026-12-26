@@ -22,8 +22,7 @@ type DomainAdoption struct {
 
 	// SourceModeSSM is always false: the domain flag bit it was read from
 	// is reserved and ignored.
-	//
-	// Deprecated: the data plane uses FF0X::B groups only.
+	// The data plane uses FF0X::B groups only.
 	SourceModeSSM bool
 
 	// Successor, when non-nil, is the plane's in-flight generation

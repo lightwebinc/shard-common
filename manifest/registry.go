@@ -58,8 +58,7 @@ func (e *Entry) Authoritative() bool {
 // SourceModeSSM is always false: the flag bit it read is reserved
 // ([frame.ShardManifestFlagReserved3]) and ignored, as the data plane uses
 // FF0X::B groups only.
-//
-// Deprecated: kept so existing callers build.
+// It is kept so existing callers build.
 func (*Entry) SourceModeSSM() bool {
 	return false
 }

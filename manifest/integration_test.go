@@ -220,7 +220,7 @@ func TestIntegration_SuccessorPipelineAdopts(t *testing.T) {
 			Groups:           []uint16{0, 1},
 			Successor: &frame.SuccessorBlock{
 				ShardBits:       9, // +1 from active
-				Flags:           frame.SuccessorFlagSourceModeSSM,
+				Flags:           frame.SuccessorFlagReserved0,
 				TransitionEpoch: successorEpoch,
 			},
 		}
