@@ -11,8 +11,6 @@ package manifest
 import (
 	"fmt"
 	"time"
-
-	"github.com/lightwebinc/shard-common/frame"
 )
 
 // DomainAdoption is the adopted view of one object plane (BRC-148),
@@ -22,8 +20,9 @@ type DomainAdoption struct {
 	// 0 = nothing adopted yet.
 	ShardBits uint8
 
-	// SourceModeSSM reflects the plane's adopted addressing model
-	// (DomainFlagSourceModeSSM under quorum + hysteresis).
+	// SourceModeSSM is always false: the domain flag bit it was read from
+	// is reserved and ignored.
+	// The data plane uses FF0X::B groups only.
 	SourceModeSSM bool
 
 	// Successor, when non-nil, is the plane's in-flight generation
@@ -74,13 +73,13 @@ func (e *Evaluator) evaluateDomains(snap []*Entry, out *Adopted, now time.Time) 
 				tallies[d.DomainID] = dt
 			}
 			bumpUint8(dt.bits, d.ShardBits, en)
-			bumpBool(dt.ssm, d.Flags&frame.DomainFlagSourceModeSSM != 0, en)
+			bumpBool(dt.ssm, false, en) // the domain flag bit is reserved and ignored
 			if d.Successor != nil {
 				bumpSuccessor(dt.succ, successorKey{
 					gen:             d.Successor.GenerationID,
 					shardBits:       d.Successor.ShardBits,
 					transitionEpoch: d.Successor.TransitionEpoch,
-					ssm:             d.Successor.Flags&frame.SuccessorFlagSourceModeSSM != 0,
+					ssm:             false, // reserved, ignored
 				}, en)
 			}
 		}

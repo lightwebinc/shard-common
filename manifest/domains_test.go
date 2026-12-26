@@ -13,7 +13,7 @@ func beefDescriptor(bits uint8) frame.DomainDescriptor {
 		DomainID:  0x1,
 		ShardBits: bits,
 		SlotSpan:  1,
-		Flags:     frame.DomainFlagSourceModeSSM | frame.DomainFlagActive,
+		Flags:     frame.DomainFlagReserved0 | frame.DomainFlagActive,
 	}
 }
 
@@ -56,8 +56,8 @@ func TestDomainAdoptionQuorum(t *testing.T) {
 	*now = now.Add(2 * time.Second)
 	got = ev.Evaluate(snap)
 	da = got.Domains[0x1]
-	if da.ShardBits != 12 || !da.SourceModeSSM || !da.QuorumMet || da.Divergent {
-		t.Fatalf("after hysteresis: %+v (want bits 12, ssm, quorum, no divergence)", da)
+	if da.ShardBits != 12 || da.SourceModeSSM || !da.QuorumMet || da.Divergent {
+		t.Fatalf("after hysteresis: %+v (want bits 12, reserved ssm bit ignored, quorum, no divergence)", da)
 	}
 	if !got.QuorumMet["domain_1_shard_bits"] {
 		t.Error("QuorumMet telemetry key missing")
@@ -153,7 +153,7 @@ func TestDomainSuccessorAdoption(t *testing.T) {
 	d.Flags |= frame.DomainFlagSuccessorValid
 	d.Successor = &frame.SuccessorBlock{
 		ShardBits:       13,
-		Flags:           frame.SuccessorFlagSourceModeSSM,
+		Flags:           frame.SuccessorFlagReserved0,
 		TransitionEpoch: 1_700_000_000,
 	}
 	for i := range d.Successor.GenerationID {
@@ -174,7 +174,7 @@ func TestDomainSuccessorAdoption(t *testing.T) {
 	got = ev.Evaluate(snap)
 	da = got.Domains[0x1]
 	s := da.Successor
-	if s == nil || s.ShardBits != 13 || !s.SourceModeSSM || s.TransitionEpoch != 1_700_000_000 {
+	if s == nil || s.ShardBits != 13 || s.SourceModeSSM || s.TransitionEpoch != 1_700_000_000 {
 		t.Fatalf("per-domain successor not adopted: %+v", s)
 	}
 }

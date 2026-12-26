@@ -21,11 +21,15 @@ const (
 	// shutdown; consumers MAY evict the corresponding registry entry immediately.
 	ShardManifestFlagShutdown byte = 1 << 2
 
-	// ShardManifestFlagSourceModeSSM declares the data plane uses
-	// Source-Specific Multicast (FF3x::/32 per RFC 4607). Auto-configuration
-	// consumers MUST use the SSM prefix when computing data-plane group
-	// addresses derived from this manifest.
-	ShardManifestFlagSourceModeSSM byte = 1 << 3
+	// ShardManifestFlagReserved3 is reserved: the data plane uses FF0X::B
+	// groups only. [EncodeShardManifest] never sets it and
+	// [DecodeShardManifest] clears it, so a peer that sets it is ignored.
+	ShardManifestFlagReserved3 byte = 1 << 3
+
+	// ShardManifestFlagSourceModeSSM is the old name of
+	// [ShardManifestFlagReserved3], kept so existing callers build. It is
+	// never set on the wire and always reads as clear.
+	ShardManifestFlagSourceModeSSM = ShardManifestFlagReserved3
 
 	// ShardManifestFlagSourcesValid indicates the trailing payload includes
 	// SourceCount × 16 bytes of publisher source IPv6 addresses after the
@@ -74,10 +78,22 @@ const SuccessorBlockSize = 24
 
 // SuccessorFlag bits for [SuccessorBlock.Flags].
 const (
-	// SuccessorFlagSourceModeSSM declares that the successor generation's
-	// data plane uses Source-Specific Multicast. Mirrors
-	// [ShardManifestFlagSourceModeSSM] but for the incoming generation.
-	SuccessorFlagSourceModeSSM byte = 1 << 0
+	// SuccessorFlagReserved0 is reserved, as [ShardManifestFlagReserved3]
+	// is for the incoming generation: never set on send, cleared on read.
+	SuccessorFlagReserved0 byte = 1 << 0
+
+	// SuccessorFlagSourceModeSSM is the old name of [SuccessorFlagReserved0],
+	// kept so existing callers build. It is never set and always reads as
+	// clear.
+	SuccessorFlagSourceModeSSM = SuccessorFlagReserved0
+)
+
+// Reserved flag bits: cleared before a manifest is encoded and after it is
+// decoded, so they are never sent and never acted on.
+const (
+	shardManifestReservedFlags = ShardManifestFlagReserved3
+	successorReservedFlags     = SuccessorFlagReserved0
+	domainReservedFlags        = DomainFlagReserved0
 )
 
 // SuccessorBlock describes the incoming generation in a BRC-139
@@ -89,8 +105,8 @@ type SuccessorBlock struct {
 	// ShardBits is the incoming generation's shard-bit width. The pilot
 	// MUST keep |ShardBits - active ShardBits| ≤ 1.
 	ShardBits uint8
-	// Flags carry per-successor mode bits (currently only
-	// [SuccessorFlagSourceModeSSM]).
+	// Flags carry per-successor bits; none is defined
+	// ([SuccessorFlagReserved0] is reserved).
 	Flags uint8
 	// TransitionEpoch is the Unix-seconds time at which the successor
 	// becomes the sole active generation. Bridging consumers exit the
@@ -142,9 +158,12 @@ const (
 
 // DomainDescriptor flag bits ([DomainDescriptor.Flags]).
 const (
-	// DomainFlagSourceModeSSM declares this plane's data plane uses SSM
-	// (FF3x addressing).
-	DomainFlagSourceModeSSM byte = 1 << 0
+	// DomainFlagReserved0 is reserved, as [ShardManifestFlagReserved3] is
+	// for a plane: never set on send, cleared on read.
+	DomainFlagReserved0 byte = 1 << 0
+	// DomainFlagSourceModeSSM is the old name of [DomainFlagReserved0], kept so
+	// existing callers build. It is never set and always reads as clear.
+	DomainFlagSourceModeSSM = DomainFlagReserved0
 	// DomainFlagSuccessorValid indicates a 24-byte Successor block follows
 	// this descriptor's core.
 	DomainFlagSuccessorValid byte = 1 << 1
@@ -475,7 +494,7 @@ func EncodeShardManifest(m *ShardManifest, buf []byte) (int, error) {
 	binary.BigEndian.PutUint32(buf[0:4], MagicBSV)
 	binary.BigEndian.PutUint16(buf[4:6], ProtoVer)
 	buf[6] = MsgTypeShardManifest
-	buf[7] = m.Flags
+	buf[7] = m.Flags &^ shardManifestReservedFlags
 	copy(buf[8:24], m.SrcIPv6[:])
 	binary.BigEndian.PutUint32(buf[24:28], m.InstanceID)
 	binary.BigEndian.PutUint32(buf[28:32], m.Epoch)
@@ -520,7 +539,7 @@ func EncodeShardManifest(m *ShardManifest, buf []byte) (int, error) {
 	if successorValid {
 		copy(buf[off:off+16], m.Successor.GenerationID[:])
 		buf[off+16] = m.Successor.ShardBits
-		buf[off+17] = m.Successor.Flags
+		buf[off+17] = m.Successor.Flags &^ successorReservedFlags
 		buf[off+18] = 0 // Reserved
 		buf[off+19] = 0
 		binary.BigEndian.PutUint32(buf[off+20:off+24], m.Successor.TransitionEpoch)
@@ -535,7 +554,7 @@ func EncodeShardManifest(m *ShardManifest, buf []byte) (int, error) {
 			buf[off] = d.DomainID
 			buf[off+1] = d.ShardBits
 			buf[off+2] = d.SlotSpan
-			buf[off+3] = d.Flags
+			buf[off+3] = d.Flags &^ domainReservedFlags
 			buf[off+4] = d.Version
 			buf[off+5] = 0 // Reserved: zero on send, ignored on receive
 			buf[off+6] = 0
@@ -545,7 +564,7 @@ func EncodeShardManifest(m *ShardManifest, buf []byte) (int, error) {
 			if d.Successor != nil {
 				copy(buf[off:off+16], d.Successor.GenerationID[:])
 				buf[off+16] = d.Successor.ShardBits
-				buf[off+17] = d.Successor.Flags
+				buf[off+17] = d.Successor.Flags &^ successorReservedFlags
 				buf[off+18] = 0
 				buf[off+19] = 0
 				binary.BigEndian.PutUint32(buf[off+20:off+24], d.Successor.TransitionEpoch)
@@ -580,7 +599,7 @@ func DecodeShardManifest(buf []byte) (*ShardManifest, error) {
 	}
 
 	m := &ShardManifest{
-		Flags:            buf[7],
+		Flags:            buf[7] &^ shardManifestReservedFlags,
 		InstanceID:       binary.BigEndian.Uint32(buf[24:28]),
 		Epoch:            binary.BigEndian.Uint32(buf[28:32]),
 		TTL:              binary.BigEndian.Uint16(buf[32:34]),
@@ -715,7 +734,7 @@ func DecodeShardManifest(buf []byte) (*ShardManifest, error) {
 	if successorValid {
 		s := &SuccessorBlock{
 			ShardBits:       buf[off+16],
-			Flags:           buf[off+17],
+			Flags:           buf[off+17] &^ successorReservedFlags,
 			TransitionEpoch: binary.BigEndian.Uint32(buf[off+20 : off+24]),
 		}
 		copy(s.GenerationID[:], buf[off:off+16])
@@ -742,7 +761,7 @@ func DecodeShardManifest(buf []byte) (*ShardManifest, error) {
 				DomainID:  buf[off],
 				ShardBits: buf[off+1],
 				SlotSpan:  buf[off+2],
-				Flags:     buf[off+3],
+				Flags:     buf[off+3] &^ domainReservedFlags,
 				Version:   buf[off+4],
 				// Reserved bytes [5:8] ignored on receive.
 			}
@@ -751,7 +770,7 @@ func DecodeShardManifest(buf []byte) (*ShardManifest, error) {
 			if d.Flags&DomainFlagSuccessorValid != 0 {
 				s := &SuccessorBlock{
 					ShardBits:       buf[off+16],
-					Flags:           buf[off+17],
+					Flags:           buf[off+17] &^ successorReservedFlags,
 					TransitionEpoch: binary.BigEndian.Uint32(buf[off+20 : off+24]),
 				}
 				copy(s.GenerationID[:], buf[off:off+16])
