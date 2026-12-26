@@ -16,9 +16,7 @@ type Adopted struct {
 	// hysteresis has elapsed.
 	ShardBits uint8
 
-	// SourceModeSSM is false unless an operator pins it: announcers'
-	// source-mode bits are reserved and ignored on read.
-	// The data plane uses FF0X::B groups only.
+	// SourceModeSSM reflects the adopted addressing model.
 	SourceModeSSM bool
 
 	// PilotGroups is the union of Flags.GroupsValid payloads from the
@@ -200,7 +198,7 @@ func (e *Evaluator) Evaluate(snap []*Entry) Adopted {
 				gen:             en.Successor.GenerationID,
 				shardBits:       en.Successor.ShardBits,
 				transitionEpoch: en.Successor.TransitionEpoch,
-				ssm:             false, // the successor flag bit is reserved and ignored
+				ssm:             en.Successor.Flags&0x01 != 0,
 			}
 			bumpSuccessor(successorT, sv, en)
 		}

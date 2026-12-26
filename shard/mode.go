@@ -2,10 +2,10 @@ package shard
 
 import "fmt"
 
-// SourceMode selects the multicast addressing model. The data plane uses
-// FF0X::B groups only ([SourceModeASM]); [SourceModeSSM] is deprecated and
-// kept so existing callers build. [ScopeGlobal] with [SourceModeASM] is
-// rejected by [Prefix].
+// SourceMode selects the multicast addressing model (RFC 4607 SSM vs ASM).
+// SSM is the preferred mode; ASM is supported for legacy / compatibility
+// deployments. RFC 8815 deprecates inter-domain ASM, so [ScopeGlobal]
+// combined with [SourceModeASM] is rejected by [Prefix].
 type SourceMode uint8
 
 const (
@@ -14,8 +14,9 @@ const (
 	// in the fabric.
 	SourceModeASM SourceMode = iota
 
-	// SourceModeSSM is ruled out (FF0X::B only). It is kept
-	// so existing callers build; new code must not use it.
+	// SourceModeSSM is source-specific multicast (RFC 4607): receivers
+	// join (S, G) and the network forwards only from S. Requires
+	// PIM-SSM in the fabric and MLDv2 on the L2 segment.
 	SourceModeSSM
 )
 
@@ -52,7 +53,7 @@ const (
 	ScopeSite Scope = iota
 
 	// ScopeGlobal is inter-domain (IPv6 multicast scope nibble 0xE).
-	// ASM is not permitted at global scope (RFC 8815).
+	// Per RFC 8815, only SSM is permitted at global scope.
 	ScopeGlobal
 )
 
@@ -86,9 +87,11 @@ func ParseScope(s string) (Scope, error) {
 //
 //	(ASM,  site)   → 0xFF05
 //	(ASM,  global) → unsupported (RFC 8815 deprecates inter-domain ASM)
+//	(SSM,  site)   → 0xFF35
+//	(SSM,  global) → 0xFF3E
 //
-// An error is returned for (ASM, global). The deprecated [SourceModeSSM]
-// combinations still return their prefixes for existing callers only.
+// An error is returned for (ASM, global). All other combinations are
+// supported.
 func Prefix(mode SourceMode, scope Scope) (uint16, error) {
 	switch {
 	case mode == SourceModeASM && scope == ScopeSite:
@@ -98,7 +101,7 @@ func Prefix(mode SourceMode, scope Scope) (uint16, error) {
 	case mode == SourceModeSSM && scope == ScopeGlobal:
 		return 0xFF3E, nil
 	case mode == SourceModeASM && scope == ScopeGlobal:
-		return 0, fmt.Errorf("shard: ASM at global scope is deprecated by RFC 8815; inter-domain delivery is not supported")
+		return 0, fmt.Errorf("shard: ASM at global scope is deprecated by RFC 8815; use SSM for inter-domain delivery")
 	default:
 		return 0, fmt.Errorf("shard: unsupported (mode=%s, scope=%s) combination", mode, scope)
 	}

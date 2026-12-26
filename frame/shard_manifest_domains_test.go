@@ -27,7 +27,7 @@ func domainsManifest() *ShardManifest {
 		DomainID:  0x1,
 		ShardBits: 12,
 		SlotSpan:  1,
-		Flags:     DomainFlagReserved0 | DomainFlagActive,
+		Flags:     DomainFlagSourceModeSSM | DomainFlagActive,
 	}
 	for i := range beef.GenerationID {
 		beef.GenerationID[i] = byte(0xB0 + i)
@@ -66,7 +66,7 @@ func TestDomainsRoundTrip(t *testing.T) {
 		ShardBits: 4,
 		SlotSpan:  1,
 		Flags:     DomainFlagActive | DomainFlagSuccessorValid,
-		Successor: &SuccessorBlock{ShardBits: 5, Flags: SuccessorFlagReserved0, TransitionEpoch: 1234},
+		Successor: &SuccessorBlock{ShardBits: 5, Flags: SuccessorFlagSourceModeSSM, TransitionEpoch: 1234},
 	}
 	for i := range d2.Successor.GenerationID {
 		d2.Successor.GenerationID[i] = byte(0xD0 + i)
@@ -83,14 +83,12 @@ func TestDomainsRoundTrip(t *testing.T) {
 	}
 	b := got.Domains[0]
 	if b.DomainID != 0x1 || b.ShardBits != 12 || b.SlotSpan != 1 ||
-		b.Flags != DomainFlagActive || // the reserved bit set on send is cleared
-		b.Version != 0 ||
+		b.Flags != (DomainFlagSourceModeSSM|DomainFlagActive) || b.Version != 0 ||
 		b.GenerationID != m.Domains[0].GenerationID || b.Successor != nil {
 		t.Errorf("beef descriptor mismatch: %+v", b)
 	}
 	s := got.Domains[1].Successor
-	if s == nil || s.ShardBits != 5 || s.Flags != 0 || // reserved bit cleared
-
+	if s == nil || s.ShardBits != 5 || s.Flags != SuccessorFlagSourceModeSSM ||
 		s.TransitionEpoch != 1234 || s.GenerationID != d2.Successor.GenerationID {
 		t.Errorf("per-domain successor mismatch: %+v", s)
 	}
