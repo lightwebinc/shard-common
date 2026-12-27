@@ -44,7 +44,7 @@
 //
 //	Offset  Size  Field          Value / notes
 //	------  ----  -----          -------------
-//	     0    92  (BRC-124 hdr)  Identical layout; FrameVer = 0x03; PayloadLen = fragment data size
+//	     0    92  (BRC-124 hdr)  Identical layout; FrameVer = 0x03; byte 7 = byte 7 of the original frame; PayloadLen = fragment data size
 //	    92     4  OrigPayloadLen Total unfragmented payload size (uint32 BE)
 //	    96     2  FragIndex      0-based fragment index (uint16 BE)
 //	    98     2  FragTotal      Total number of fragments (uint16 BE)
@@ -222,6 +222,11 @@ const (
 	// MsgTypeACK identifies a "frame found, retransmit dispatched" response
 	// from a retry endpoint (BRC-126).
 	MsgTypeACK byte = 0x12
+
+	// MsgTypeTHROTTLED identifies a congestion response from a retry
+	// endpoint (BRC-126): the request was not served now, and the low
+	// nibble of the flags byte carries a backoff hint.
+	MsgTypeTHROTTLED byte = 0x13
 
 	// MsgTypeADVERT identifies a periodic beacon advertisement from a retry
 	// endpoint (BRC-126).

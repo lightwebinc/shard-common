@@ -80,7 +80,10 @@ func DecodeFragment(buf []byte) (*FragFrame, error) {
 // the number of bytes written.
 //
 // hashKey and seqNum are the proxy-stamped values for this fragment. fragData
-// is the slice of the original payload belonging to this fragment.
+// is the slice of the original payload belonging to this fragment. msgType is
+// byte 7 of the original frame, carried through unchanged into every fragment
+// (BRC-130): the BlockMsgType or SubtreeMsgType of a block or subtree frame,
+// the DeliverCount of a BRC-149 object frame, 0 where the original has none.
 // buf must be at least [HeaderSizeV3] + len(fragData) bytes.
 func EncodeFragment(
 	buf []byte,
@@ -92,6 +95,7 @@ func EncodeFragment(
 	fragIndex uint16,
 	fragTotal uint16,
 	origFrameVer byte,
+	msgType byte,
 	fragData []byte,
 ) (int, error) {
 	total := HeaderSizeV3 + len(fragData)
@@ -102,7 +106,7 @@ func EncodeFragment(
 	binary.BigEndian.PutUint32(buf[0:4], MagicBSV)
 	binary.BigEndian.PutUint16(buf[4:6], ProtoVer)
 	buf[6] = FrameVerV3
-	buf[7] = 0
+	buf[7] = msgType
 	copy(buf[8:40], txID[:])
 	binary.BigEndian.PutUint64(buf[40:48], hashKey)
 	binary.BigEndian.PutUint64(buf[48:56], seqNum)
