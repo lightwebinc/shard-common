@@ -289,7 +289,7 @@ func TestEncodeFragmentOrigFrameVer_RoundTrip(t *testing.T) {
 	fragData := []byte("test-v4-frag")
 
 	buf := make([]byte, HeaderSizeV3+len(fragData))
-	n, err := EncodeFragment(buf, txID, subID, 100, 1, 5000, 0, 3, FrameVerV4, fragData)
+	n, err := EncodeFragment(buf, txID, subID, 100, 1, 5000, 0, 3, FrameVerV4, BlockMsgCoinbase, fragData)
 	if err != nil {
 		t.Fatalf("EncodeFragment: %v", err)
 	}
@@ -297,6 +297,9 @@ func TestEncodeFragmentOrigFrameVer_RoundTrip(t *testing.T) {
 	ff, err := DecodeFragment(buf[:n])
 	if err != nil {
 		t.Fatalf("DecodeFragment: %v", err)
+	}
+	if ff.MsgType != BlockMsgCoinbase {
+		t.Fatalf("byte 7: got 0x%02x, want 0x%02x", ff.MsgType, BlockMsgCoinbase)
 	}
 
 	if ff.OrigFrameVer != FrameVerV4 {
@@ -316,7 +319,7 @@ func TestEncodeFragmentOrigFrameVer_Zero_DefaultV2(t *testing.T) {
 	fragData := []byte("default")
 
 	buf := make([]byte, HeaderSizeV3+len(fragData))
-	if _, err := EncodeFragment(buf, txID, subID, 1, 1, 100, 0, 1, 0, fragData); err != nil {
+	if _, err := EncodeFragment(buf, txID, subID, 1, 1, 100, 0, 1, 0, 0, fragData); err != nil {
 		t.Fatal(err)
 	}
 
