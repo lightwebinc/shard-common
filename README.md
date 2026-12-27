@@ -10,7 +10,7 @@
 Shared protocol primitives for the BSV transaction sharding pipeline. Imported
 by `shard-proxy`, `shard-listener`, `retry-endpoint`, `subtx-generator`,
 `shard-manifest`, `teranode-bridge`, `arcade-bridge`, `beef-generator`,
-`overlay-bridge`, and `multicast-test`.
+`overlay-bridge`, `interest-relay`, and `multicast-test`.
 
 ![The programs of the pipeline import shard-common, the one library that holds their shared wire formats, group addressing, flow numbering and helpers](docs/figures/shared-library.svg)
 
