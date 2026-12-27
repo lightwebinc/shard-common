@@ -320,7 +320,7 @@ const (
 // Kinds of an [Evidence] entry.
 const (
 	// EvidenceHost: a host stamp carrier, raw (Internet Postage, an open
-	// stamp: 1bsv-ops docs/design/service/host-stamps.md). Its sheet travels
+	// stamp). Its sheet travels
 	// as an [ObjectSheet].
 	EvidenceHost byte = 1
 )
